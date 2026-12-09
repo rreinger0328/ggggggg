@@ -210,3 +210,55 @@ func TestTokenizeStripsNoise(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 }
+
+// Non-list tokens are dropped, not just non-letters. These came from a real
+// photo of a seed phrase screen: UI chrome around the words produced this
+// garbage, and the bare "e" between group and ski broke an otherwise valid
+// 12-word phrase.
+func TestTokenizeDropsNonWordlistTokens(t *testing.T) {
+	raw := "18:08 GEE -. SM bicia ARMEMS MRR, HMR entail " +
+		"acoustic absent adult )6 group e) ski conduct relax bacon"
+	got := tokenize(raw)
+	want := "acoustic absent adult group ski conduct relax bacon"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+}
+
+// Regression for the real case: a photographed seed screen where OCR inserted a
+// stray "e" mid-sequence. Before the wordlist filter this produced zero hits.
+func TestRealOCRPhotoRegression(t *testing.T) {
+	// Verbatim tesseract output from a phone photo of a 12-word backup screen.
+	raw := "18:08 GEE -. \\\\\n" +
+		"|\n" +
+		"SM bicia\n" +
+		"ARMEMS MRR, HMR entail\n" +
+		"\n" +
+		"| acoustic absent 4\n" +
+		"3 raise 4 public\n" +
+		"\n" +
+		"adult )6 group e)\n" +
+		"\n" +
+		"ski 08 conduct\n" +
+		"\n" +
+		"relax bacon\n" +
+		"| debris 12. unveil\n" +
+		"\n" +
+		"@ wamaica\n" +
+		"EE\n"
+
+	hits := Match(raw)
+	if len(hits) != 1 {
+		t.Fatalf("want 1 hit from the real OCR capture, got %d: %+v", len(hits), hits)
+	}
+	if hits[0].Count != 12 {
+		t.Fatalf("want 12 words, got %d", hits[0].Count)
+	}
+	want := "acoustic absent raise public adult group ski conduct relax bacon debris unveil"
+	if hits[0].Line != want {
+		t.Fatalf("got  %q\nwant %q", hits[0].Line, want)
+	}
+	if !bip39.IsMnemonicValid(hits[0].Line) {
+		t.Fatal("matched phrase is not checksum-valid")
+	}
+}

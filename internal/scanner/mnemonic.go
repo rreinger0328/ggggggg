@@ -136,9 +136,18 @@ func matchPass(text string) []Hit {
 	return hits
 }
 
-// tokenize lowercases, maps every non a-z character to a space and drops empty
-// fields. Digits are delimiters: a mnemonic line is pure lowercase words, so
-// splitting on digits recovers the run when OCR glues an index number to it.
+// tokenize lowercases, maps every non a-z character to a space, and keeps only
+// tokens that exist in the BIP39 English word list.
+//
+// The list filter is what makes real OCR output work. A photo of a seed screen
+// routinely produces stray letters from UI chrome -- "adult )6 group e)" yields
+// a bare "e" -- and a single extra token in the middle shifts every subsequent
+// sliding window by one, so a correct 12-word phrase fails its checksum. Since
+// the shortest BIP39 word is three letters and every real word is in the list,
+// dropping non-list tokens removes the noise without risking a true hit.
+//
+// Digits are delimiters for the same reason: an index number glued to a word
+// must not join it.
 func tokenize(text string) []string {
 	var sb strings.Builder
 	sb.Grow(len(text))
@@ -150,7 +159,15 @@ func tokenize(text string) []string {
 			sb.WriteByte(' ')
 		}
 	}
-	return strings.Fields(sb.String())
+
+	fields := strings.Fields(sb.String())
+	out := fields[:0]
+	for _, f := range fields {
+		if _, ok := wordSet[f]; ok {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // checksumOK runs the real BIP39 validation. Kept behind a small wrapper so the
