@@ -10,3 +10,7 @@
 # local env with real credentials
 .env
 deploy/.env
+
+# scratch: debug scripts and test images must never be committed
+_*
+*.tar.gz
