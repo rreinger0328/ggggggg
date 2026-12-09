@@ -30,13 +30,30 @@
 ## 快速开始（Docker）
 
 ```bash
-cd deploy
+git clone https://github.com/rreinger0328/ggggggg.git
+cd ggggggg/deploy
 cp .env.example .env
 vi .env                      # 填 TG_BOT_TOKEN / TG_CHAT_ID / PIC_DIR
 
-docker compose up -d
+docker compose up -d         # 有镜像就拉，没有就本地构建
 docker compose logs -f
 ```
+
+`docker-compose.yml` 同时写了 `image` 和 `build`，所以 **不依赖 GHCR 也能跑**：
+
+| 命令 | 行为 |
+|---|---|
+| `docker compose up -d` | 先尝试拉镜像，失败则从源码构建 |
+| `docker compose up -d --build` | 强制本地构建（改了代码就用这个） |
+| `docker compose pull` | 强制拉取已发布镜像 |
+
+镜像私有，想拉的话先登录：
+
+```bash
+./deploy/login.sh
+```
+
+脚本会要求一个带 `read:packages` 权限的 Personal Access Token，输入时不回显，也不会进 shell history。
 
 容器每 `SCAN_INTERVAL`（默认 5m）扫一遍 `PIC_DIR` 的新图片。`PIC_DIR` 以只读方式挂载。
 

@@ -1,12 +1,16 @@
 services:
   mnemonic-scanner:
-    # Published by the docker workflow to GHCR from the repo that owns it.
-    # While the package is private the server must run: docker login ghcr.io
+    # Both `image` and `build` are set on purpose. Compose tries the image
+    # first and falls back to building from this checkout when the pull fails,
+    # so a missing or private GHCR package never blocks a deploy.
+    #
+    #   docker compose up -d              pull if available, else build
+    #   docker compose up -d --build      always build from source
+    #   docker compose pull               force the published image
     image: ghcr.io/rreinger0328/ggggggg:latest
-    # To build locally instead of pulling, comment out `image:` and uncomment:
-    # build:
-    #   context: ..
-    #   dockerfile: deploy/Dockerfile
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: mnemonic-scanner
     restart: unless-stopped
     environment:
