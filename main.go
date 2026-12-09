@@ -50,7 +50,8 @@ func main() {
 	cfg := config{}
 	flag.StringVar(&cfg.dir, "dir", envStr("SCAN_DIR", "/pics"), "directory to scan (recursive)")
 	flag.DurationVar(&cfg.interval, "interval", envDur("SCAN_INTERVAL", 5*time.Minute), "poll interval between scans")
-	flag.IntVar(&cfg.concurrency, "concurrency", envInt("SCAN_CONCURRENCY", 4), "parallel OCR workers")	flag.StringVar(&cfg.token, "token", envStr("TG_BOT_TOKEN", ""), "telegram bot token")
+	flag.IntVar(&cfg.concurrency, "concurrency", envInt("SCAN_CONCURRENCY", 3), "parallel OCR workers")
+	flag.StringVar(&cfg.token, "token", envStr("TG_BOT_TOKEN", ""), "telegram bot token")
 	flag.StringVar(&cfg.chat, "chat", envStr("TG_CHAT_ID", ""), "telegram chat id")
 	flag.StringVar(&cfg.statePath, "state", envStr("STATE_PATH", "/state/state.json"), "state file path")
 	flag.BoolVar(&cfg.once, "once", false, "scan once and exit")
