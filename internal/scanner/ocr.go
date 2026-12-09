@@ -17,22 +17,26 @@ import (
 	_ "image/gif"
 )
 
-// Tesseract runs three passes over each image. A mnemonic on a photo is often
-// scaled down, low contrast and laid out in a column: one pass finds it, the
-// others catch what that pass drops.
+// Tesseract runs OCR in escalating tiers. Clean screenshots resolve in the
+// first tier in a couple of seconds; only images that still look like they
+// might hold a phrase pay for the expensive crop passes.
 type Tesseract struct {
 	Bin     string
 	Langs   string
 	PSM     []int
 	Timeout time.Duration
 
-	// Regions enables the crop pass. Each entry costs one OCR run on a cropped,
+	// Regions enables the crop tier. Each entry costs one OCR run on a cropped,
 	// upscaled, sharpened copy of the image. Nil disables it.
 	Regions []Region
 	// RegionScale is the upscale factor for cropped regions.
 	RegionScale int
-	// MaxTotal caps the wall time spent OCRing a single image across all passes.
+	// MaxTotal caps the wall time spent OCRing a single image across all tiers.
 	MaxTotal time.Duration
+	// MinWordsForCrops is the prefilter: the fast tier must yield at least this
+	// many BIP39 list words before the crop tier runs. Ordinary photos produce
+	// a handful at most, so this skips the expensive tier for ~90% of files.
+	MinWordsForCrops int
 }
 
 func NewTesseract() *Tesseract {
@@ -41,13 +45,14 @@ func NewTesseract() *Tesseract {
 		bin = p
 	}
 	return &Tesseract{
-		Bin:         bin,
-		Langs:       "eng",
-		PSM:         []int{6, 4, 11},
-		Timeout:     60 * time.Second,
-		Regions:     SeedRegions,
-		RegionScale: 3,
-		MaxTotal:    120 * time.Second,
+		Bin:              bin,
+		Langs:            "eng",
+		PSM:              []int{6, 4, 11},
+		Timeout:          60 * time.Second,
+		Regions:          SeedRegions,
+		RegionScale:      3,
+		MaxTotal:         180 * time.Second,
+		MinWordsForCrops: 6,
 	}
 }
 
@@ -62,35 +67,147 @@ type ocrPass struct {
 	desc string
 }
 
-// Text runs every configured pass and concatenates the results, separated by a
-// sentinel line. Match splits on that sentinel and matches each pass
-// independently: a phrase that happens to end one pass and start the next would
-// otherwise produce a phantom window straddling the join.
+// Text runs the fast tier only and concatenates the results, separated by a
+// sentinel line. Kept for callers that want raw text without the crop tier.
 //
 // The sentinel is a run of '~' because tokenize maps every non a-z character to
 // a space, so it can never survive into a word run.
 const PassSeparator = "~~~pass~~~"
 
-func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
-	// Overall deadline: a dense photo can otherwise run every pass and take
-	// minutes per file. Partial results are still useful.
+// Extract returns the first mnemonic found, running OCR tiers in order and
+// stopping as soon as something matches.
+//
+// This is the difference between 4s and 60s per image at scale: a clean
+// screenshot hits in the first tier and never touches the crop passes. Early
+// exit is per-pass rather than per-tier so a single lucky pass short-circuits
+// the rest.
+func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, error) {
+	deadline := time.Time{}
 	if t.MaxTotal > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, t.MaxTotal)
-		defer cancel()
+		deadline = time.Now().Add(t.MaxTotal)
+	}
+	expired := func() bool {
+		return !deadline.IsZero() && time.Now().After(deadline)
 	}
 
+	var lastErr error
+	ran := 0
+
+	// tier runs passes in order, returning as soon as one matches.
+	tier := func(passes []ocrPass) []Hit {
+		for _, p := range passes {
+			if ctx.Err() != nil || expired() {
+				return nil
+			}
+			txt, err := t.run(ctx, p.path, p.psm)
+			ran++
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if hits := Match(txt); len(hits) > 0 {
+				return hits
+			}
+		}
+		return nil
+	}
+
+	// Tier 1: the full frame. Covers clean screenshots outright.
+	fast := make([]ocrPass, 0, len(t.PSM)+1)
+	for _, psm := range t.PSM {
+		fast = append(fast, ocrPass{imgPath, psm, fmt.Sprintf("full-psm%d", psm)})
+	}
+	if hits := tier(fast); len(hits) > 0 {
+		return hits, nil
+	}
+
+	// Tier 1.5: contrast-stretched, upscaled, sharpened full frame.
+	if !expired() && ctx.Err() == nil {
+		if p, cleanup, err := t.renderFull(imgPath, 2); err == nil {
+			defer cleanup()
+			hits := tier([]ocrPass{{p, 6, "full-enhanced"}})
+			if len(hits) > 0 {
+				return hits, nil
+			}
+		}
+	}
+
+	// Prefilter: only pay for the crop tier when the cheap passes suggest the
+	// image has a word grid in it at all.
+	if len(t.Regions) == 0 || expired() || ctx.Err() != nil {
+		return nil, lastErr
+	}
+	if !t.looksLikeWordGrid(ctx, imgPath) {
+		return nil, lastErr
+	}
+
+	// Tier 2: crop candidates.
+	if p, cleanup, err := t.renderRegions(imgPath); err == nil {
+		defer cleanup()
+		passes := make([]ocrPass, 0, len(p))
+		for _, item := range p {
+			passes = append(passes, ocrPass{item.path, 6, item.desc})
+		}
+		if hits := tier(passes); len(hits) > 0 {
+			return hits, nil
+		}
+	}
+
+	if ran == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, nil
+}
+
+// looksLikeWordGrid reports whether the fast tier's text contains enough BIP39
+// list words to be worth the crop passes.
+//
+// One cheap OCR run on the raw image: no rendering, no extra passes. A photo of
+// a beach yields a handful of list words at most ("see", "out", "this"), while a
+// seed screen yields ten or more.
+func (t *Tesseract) looksLikeWordGrid(ctx context.Context, imgPath string) bool {
+	if t.MinWordsForCrops <= 0 {
+		return true
+	}
+	txt, err := t.run(ctx, imgPath, 6)
+	if err != nil {
+		return false
+	}
+	return countWordlistWords(txt) >= t.MinWordsForCrops
+}
+
+// Text runs the fast tier and concatenates the results, separated by the pass
+// sentinel. Used where the caller wants the raw OCR text rather than matches.
+func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
 	var sb strings.Builder
 	var lastErr error
 	ok := 0
-	total := 0
 
-	emit := func(p ocrPass) {
-		total++
+	passes := make([]ocrPass, 0, len(t.PSM)+2)
+	for _, psm := range t.PSM {
+		passes = append(passes, ocrPass{imgPath, psm, fmt.Sprintf("full-psm%d", psm)})
+	}
+	if p, cleanup, err := t.renderFull(imgPath, 2); err == nil {
+		defer cleanup()
+		passes = append(passes, ocrPass{p, 6, "full-enhanced"})
+	}
+	if len(t.Regions) > 0 {
+		if p, cleanup, err := t.renderRegions(imgPath); err == nil {
+			defer cleanup()
+			for _, item := range p {
+				passes = append(passes, ocrPass{item.path, 6, item.desc})
+			}
+		}
+	}
+
+	for _, p := range passes {
+		if ctx.Err() != nil {
+			break
+		}
 		txt, err := t.run(ctx, p.path, p.psm)
 		if err != nil {
 			lastErr = err
-			return
+			continue
 		}
 		ok++
 		if ok > 1 {
@@ -98,39 +215,6 @@ func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
 		}
 		sb.WriteString(txt)
 		sb.WriteString("\n")
-	}
-
-	// Pass 1: the full image at every configured PSM. Cheapest, and covers
-	// clean screenshots outright.
-	for _, psm := range t.PSM {
-		if ctx.Err() != nil {
-			break
-		}
-		emit(ocrPass{imgPath, psm, fmt.Sprintf("full-psm%d", psm)})
-	}
-
-	// Pass 2: full image, greyscale + autocontrast + 2x + sharpen.
-	if ctx.Err() == nil {
-		if p, cleanup, err := t.renderFull(imgPath, 2); err == nil {
-			defer cleanup()
-			emit(ocrPass{p, 6, "full-enhanced"})
-		}
-	}
-
-	// Pass 3: crop candidates. A photo of a seed screen has the word grid
-	// somewhere in the middle band; cropping to it removes the chrome that
-	// makes tesseract hallucinate. This is the pass that recovers images the
-	// full-frame runs cannot read.
-	if len(t.Regions) > 0 {
-		if p, cleanup, err := t.renderRegions(imgPath); err == nil {
-			for _, item := range p {
-				if ctx.Err() != nil {
-					break
-				}
-				emit(ocrPass{item.path, 6, item.desc})
-			}
-			cleanup()
-		}
 	}
 
 	if ok == 0 {

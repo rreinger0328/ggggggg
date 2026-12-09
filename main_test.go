@@ -15,6 +15,7 @@ import (
 
 	"github.com/tyler-smith/go-bip39"
 
+	"mnemonic-scanner/internal/archive"
 	"mnemonic-scanner/internal/notifier"
 	"mnemonic-scanner/internal/scanner"
 	"mnemonic-scanner/internal/state"
@@ -135,11 +136,18 @@ func TestCycleEndToEnd(t *testing.T) {
 		cfg: config{
 			dir:         root,
 			concurrency: 1,
+			digestSize:  20,
 		},
 		conv: scanner.NewConverter(),
 		ocr:  scanner.NewTesseract(),
 		st:   st,
 		tg:   tg,
+		digest: func() *notifier.Digest {
+			d := notifier.NewDigest()
+			d.FlushAt = 100
+			d.Interval = time.Hour
+			return d
+		}(),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -151,7 +159,7 @@ func TestCycleEndToEnd(t *testing.T) {
 	}
 	// The stubbed tesseract returns the same phrase for every OCR pass, so the
 	// pipeline legitimately reports the phrase once per pass. What matters is
-	// that it is found and pushed, not that the count is exactly one.
+	// that it is found and queued, not that the count is exactly one.
 	if stats.Scanned != 1 || stats.Hits < 1 {
 		t.Fatalf("stats = %+v, want 1 scanned and >=1 hit", stats)
 	}
@@ -159,9 +167,15 @@ func TestCycleEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected errors: %+v", stats)
 	}
 
+	// Hits are batched now: nothing goes out until the digest is flushed.
+	if msg, _ := got.Load().(string); msg != "" {
+		t.Fatalf("pushed before flush: %q", msg)
+	}
+	eng.FlushDigest(ctx)
+
 	msg, _ := got.Load().(string)
 	if msg == "" {
-		t.Fatal("no message pushed")
+		t.Fatal("no message pushed after flush")
 	}
 	if !strings.Contains(msg, "IMG_0001.HEIC") {
 		t.Fatalf("message missing filename:\n%s", msg)
@@ -169,7 +183,7 @@ func TestCycleEndToEnd(t *testing.T) {
 	if !strings.Contains(msg, phrase) {
 		t.Fatalf("message missing full mnemonic:\n%s", msg)
 	}
-	if !strings.Contains(msg, "词数: 12") {
+	if !strings.Contains(msg, "12词") {
 		t.Fatalf("message missing word count:\n%s", msg)
 	}
 
@@ -244,19 +258,128 @@ func TestCycleDoesNotMarkOnError(t *testing.T) {
 	}
 }
 
-func TestBuildMessage(t *testing.T) {
-	f := scanner.File{Path: "/pics/a/IMG_1.heic", Name: "IMG_1.heic"}
-	h := scanner.Hit{Words: strings.Fields("abandon ability able about above absent absorb abstract absurd abuse access accident"), Count: 12}
+// Hits now go through a digest, so a scan must queue rather than push per hit.
+func TestCycleQueuesIntoDigest(t *testing.T) {
+	phrase := newPhrase(t)
+	stageOcr(t, "wallpaper text\n"+phrase+"\n")
 
-	msg := buildMessage(f, h)
+	root := t.TempDir()
+	writeBytes(t, filepath.Join(root, "IMG_9.HEIC"), []byte("fake"))
 
-	if !strings.HasPrefix(msg, "助记词命中\n") {
-		t.Fatalf("bad header:\n%s", msg)
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	st, _ := state.Load(filepath.Join(t.TempDir(), "state.json"))
+	tg := notifier.New("t", "1")
+	tg.BaseURL = srv.URL
+	tg.MinGap = 0
+
+	dg := notifier.NewDigest()
+	dg.FlushAt = 100 // do not auto-flush during the cycle
+	dg.Interval = time.Hour
+
+	eng := &Engine{
+		cfg:    config{dir: root, concurrency: 1, digestSize: 100},
+		conv:   scanner.NewConverter(),
+		ocr:    scanner.NewTesseract(),
+		st:     st,
+		tg:     tg,
+		digest: dg,
 	}
-	for _, want := range []string{"文件: IMG_1.heic", "路径: /pics/a/IMG_1.heic", "词数: 12", "词组: abandon ability"} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("missing %q in:\n%s", want, msg)
-		}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	stats, err := eng.Cycle(ctx)
+	if err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	if stats.Hits < 1 {
+		t.Fatalf("no hits recorded: %+v", stats)
+	}
+	if n := atomic.LoadInt32(&calls); n != 0 {
+		t.Fatalf("pushed %d messages mid-cycle, want 0 (queued instead)", n)
+	}
+	if dg.Len() < 1 {
+		t.Fatalf("digest empty after %d hits", stats.Hits)
+	}
+
+	// Explicit flush sends exactly one summary message.
+	eng.FlushDigest(ctx)
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("after flush: %d messages, want 1", n)
+	}
+	if dg.Len() != 0 {
+		t.Fatalf("digest not drained: %d left", dg.Len())
+	}
+}
+
+// A processed file is moved out of the scan dir so a daily intake cannot fill
+// the disk.
+func TestCycleMovesToArchive(t *testing.T) {
+	stageOcr(t, "no phrase here qxzv")
+
+	root := t.TempDir()
+	src := filepath.Join(root, "IMG_10.jpg")
+	writeBytes(t, src, []byte("data"))
+
+	archiveRoot := t.TempDir()
+	st, _ := state.Load(filepath.Join(t.TempDir(), "state.json"))
+
+	eng := &Engine{
+		cfg:   config{dir: root, concurrency: 1, digestSize: 20},
+		conv:  scanner.NewConverter(),
+		ocr:   scanner.NewTesseract(),
+		st:    st,
+		mover: &archive.Mover{Root: archiveRoot, RetainDays: 2, Enabled: true},
+	}
+
+	stats, err := eng.Cycle(context.Background())
+	if err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	if stats.Moved != 1 {
+		t.Fatalf("moved=%d, want 1", stats.Moved)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatal("source file still in the scan dir")
+	}
+
+	// And it landed in a dated archive directory.
+	entries, _ := os.ReadDir(archiveRoot)
+	if len(entries) != 1 {
+		t.Fatalf("want 1 archive day, got %d", len(entries))
+	}
+	moved := filepath.Join(archiveRoot, entries[0].Name(), "IMG_10.jpg")
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatalf("archived file missing: %v", err)
+	}
+}
+
+// With archiving off the file must stay put.
+func TestCycleKeepsFileWhenArchiveDisabled(t *testing.T) {
+	stageOcr(t, "nothing")
+
+	root := t.TempDir()
+	src := filepath.Join(root, "IMG_11.jpg")
+	writeBytes(t, src, []byte("data"))
+
+	st, _ := state.Load(filepath.Join(t.TempDir(), "state.json"))
+	eng := &Engine{
+		cfg:   config{dir: root, concurrency: 1, digestSize: 20},
+		conv:  scanner.NewConverter(),
+		ocr:   scanner.NewTesseract(),
+		st:    st,
+		mover: &archive.Mover{Root: t.TempDir(), RetainDays: 2, Enabled: false},
+	}
+
+	eng.Cycle(context.Background())
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("file vanished with archiving disabled: %v", err)
 	}
 }
 

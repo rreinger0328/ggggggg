@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"mnemonic-scanner/internal/archive"
 	"mnemonic-scanner/internal/notifier"
 	"mnemonic-scanner/internal/scanner"
 	"mnemonic-scanner/internal/state"
@@ -29,6 +30,17 @@ type config struct {
 	once        bool
 	dryRun      bool
 	maxTextLen  int
+
+	// Archive: scanned files are moved out of the scan dir so a big daily
+	// intake cannot fill the disk.
+	archiveDir string
+	archiveOn  bool
+	retainDays int
+	pruneEvery time.Duration
+
+	// Digest: batch hits into summary messages.
+	digestSize int
+	digestGap  time.Duration
 }
 
 func main() {
@@ -44,6 +56,14 @@ func main() {
 	flag.StringVar(&cfg.statePath, "state", envStr("STATE_PATH", "/state/state.json"), "state file path")
 	flag.BoolVar(&cfg.once, "once", false, "scan once and exit")
 	flag.BoolVar(&cfg.dryRun, "dry-run", envBool("SCAN_DRY_RUN", false), "scan and log hits without pushing")
+
+	flag.StringVar(&cfg.archiveDir, "archive-dir", envStr("ARCHIVE_DIR", "/archive"), "where processed images are moved")
+	flag.BoolVar(&cfg.archiveOn, "archive", envBool("ARCHIVE_ON", true), "move processed images out of the scan dir")
+	flag.IntVar(&cfg.retainDays, "retain-days", envInt("RETAIN_DAYS", 2), "how many days of archives to keep (0 = forever)")
+	flag.DurationVar(&cfg.pruneEvery, "prune-every", envDur("PRUNE_EVERY", time.Hour), "how often to prune old archives")
+
+	flag.IntVar(&cfg.digestSize, "digest-size", envInt("DIGEST_SIZE", 20), "flush the digest at this many hits")
+	flag.DurationVar(&cfg.digestGap, "digest-interval", envDur("DIGEST_INTERVAL", 10*time.Minute), "flush the digest after this long")
 	flag.Parse()
 
 	if cfg.concurrency < 1 {
@@ -51,6 +71,9 @@ func main() {
 	}
 	if cfg.interval < 10*time.Second {
 		cfg.interval = 10 * time.Second
+	}
+	if cfg.digestSize < 1 {
+		cfg.digestSize = 1
 	}
 
 	if err := run(cfg); err != nil {
@@ -83,8 +106,22 @@ func run(cfg config) error {
 	if err != nil {
 		return fmt.Errorf("load state %q: %w", cfg.statePath, err)
 	}
+
+	mover := &archive.Mover{
+		Root:       cfg.archiveDir,
+		RetainDays: cfg.retainDays,
+		Enabled:    cfg.archiveOn,
+	}
+
+	digest := notifier.NewDigest()
+	digest.FlushAt = cfg.digestSize
+	digest.Interval = cfg.digestGap
+
 	log.Printf("scan dir=%s interval=%s concurrency=%d state=%s known=%d dry_run=%v",
 		cfg.dir, cfg.interval, cfg.concurrency, cfg.statePath, st.Len(), cfg.dryRun)
+	log.Printf("archive dir=%s enabled=%v retain=%dd prune_every=%s",
+		cfg.archiveDir, cfg.archiveOn, cfg.retainDays, cfg.pruneEvery)
+	log.Printf("digest size=%d interval=%s", cfg.digestSize, cfg.digestGap)
 
 	var tg *notifier.Telegram
 	if !cfg.dryRun {
@@ -95,12 +132,20 @@ func run(cfg config) error {
 	defer cancel()
 
 	engine := &Engine{
-		cfg:  cfg,
-		conv: conv,
-		ocr:  ocr,
-		st:   st,
-		tg:   tg,
+		cfg:    cfg,
+		conv:   conv,
+		ocr:    ocr,
+		st:     st,
+		tg:     tg,
+		mover:  mover,
+		digest: digest,
 	}
+
+	// Initial prune so a restart after downtime reclaims space immediately.
+	if n := mover.Prune(time.Now()); n > 0 {
+		log.Printf("startup prune removed %d files", n)
+	}
+	lastPrune := time.Now()
 
 	for {
 		start := time.Now()
@@ -108,16 +153,27 @@ func run(cfg config) error {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("cycle error: %v", err)
 		}
-		log.Printf("cycle done in %s: scanned=%d hit=%d errors=%d skipped=%d",
+		log.Printf("cycle done in %s: scanned=%d hit=%d errors=%d skipped=%d moved=%d",
 			time.Since(start).Round(time.Millisecond),
-			stats.Scanned, stats.Hits, stats.Errors, stats.Skipped)
+			stats.Scanned, stats.Hits, stats.Errors, stats.Skipped, stats.Moved)
 
 		if cfg.once {
+			// Flush whatever is buffered before exiting.
+			engine.FlushDigest(ctx)
 			return nil
 		}
+
+		if time.Since(lastPrune) >= cfg.pruneEvery {
+			if n := mover.Prune(time.Now()); n > 0 {
+				log.Printf("prune removed %d files", n)
+			}
+			lastPrune = time.Now()
+		}
+
 		select {
 		case <-ctx.Done():
-			log.Printf("shutdown: signal received")
+			log.Printf("shutdown: signal received, flushing digest")
+			engine.FlushDigest(context.Background())
 			return nil
 		case <-time.After(cfg.interval):
 		}
@@ -126,11 +182,13 @@ func run(cfg config) error {
 
 // Engine holds one scan cycle's dependencies so tests can drive it directly.
 type Engine struct {
-	cfg  config
-	conv *scanner.Converter
-	ocr  *scanner.Tesseract
-	st   *state.Store
-	tg   *notifier.Telegram
+	cfg    config
+	conv   *scanner.Converter
+	ocr    *scanner.Tesseract
+	st     *state.Store
+	tg     *notifier.Telegram
+	mover  *archive.Mover
+	digest *notifier.Digest
 }
 
 type Stats struct {
@@ -138,6 +196,7 @@ type Stats struct {
 	Hits    int
 	Errors  int
 	Skipped int
+	Moved   int
 }
 
 func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
@@ -227,12 +286,47 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 		}
 
 		e.st.Mark(r.file.Path, r.file.MTime, r.file.Size, hit, words)
+
+		// Move the file out after it is recorded. A move failure must not
+		// lose the result, so it is logged and the state stays written.
+		if e.mover != nil && e.mover.Enabled {
+			if _, err := e.mover.Move(r.file.Path); err != nil {
+				log.Printf("archive move failed for %s: %v", r.file.Path, err)
+			} else {
+				st.Moved++
+			}
+		}
 	}
 
 	if err := e.st.Save(); err != nil {
 		return st, fmt.Errorf("save state: %w", err)
 	}
+
+	// Flush the digest when the batch filled it.
+	if e.digest != nil && e.digest.Len() >= e.cfg.digestSize {
+		e.FlushDigest(ctx)
+	}
 	return st, nil
+}
+
+// FlushDigest sends whatever is buffered as one summary message.
+func (e *Engine) FlushDigest(ctx context.Context) {
+	if e.digest == nil || e.digest.Len() == 0 {
+		return
+	}
+	if e.cfg.dryRun || e.tg == nil {
+		msg := e.digest.Take(time.Now())
+		if msg != "" {
+			log.Printf("DIGEST (dry-run)\n%s", msg)
+		}
+		return
+	}
+	n := e.digest.Len()
+	if _, err := e.digest.Send(ctx, e.tg, time.Now()); err != nil {
+		log.Printf("digest push failed (%d queued): %v", n, err)
+		return
+	}
+	log.Printf("digest pushed: %d hits", n)
 }
 
 // processFile converts if needed, OCRs, and matches. Temporary artefacts are
@@ -244,39 +338,37 @@ func (e *Engine) processFile(ctx context.Context, f scanner.File) ([]scanner.Hit
 	}
 	defer cleanup()
 
-	text, err := e.ocr.Text(ctx, imgPath)
+	// Extract stops at the first tier that yields a match, so a clean
+	// screenshot costs one OCR run instead of a full sweep.
+	hits, err := e.ocr.Extract(ctx, imgPath)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(text) == "" {
-		return nil, nil
-	}
-	return scanner.Match(text), nil
+	return hits, nil
 }
 
-// report pushes one hit. Push failures are logged, not fatal: the file stays
-// marked so a broken bot does not rescan a whole library every five minutes.
+// report queues one hit into the digest.
 func (e *Engine) report(ctx context.Context, f scanner.File, h scanner.Hit) {
-	msg := buildMessage(f, h)
 	if e.cfg.dryRun || e.tg == nil {
-		log.Printf("HIT (dry-run) %s\n%s", f.Path, msg)
+		log.Printf("HIT (dry-run) %s (%d words)", f.Path, h.Count)
 		return
 	}
-	if err := e.tg.Send(ctx, msg); err != nil {
-		log.Printf("push failed for %s: %v", f.Path, err)
+	if e.digest == nil {
 		return
 	}
-	log.Printf("pushed %s (%d words)", f.Path, h.Count)
-}
+	full := e.digest.Add(notifier.Entry{
+		File:  f.Name,
+		Path:  f.Path,
+		Words: h.Words,
+		Count: h.Count,
+		At:    time.Now(),
+	})
+	log.Printf("hit queued %s (%d words), digest=%d", f.Path, h.Count, e.digest.Len())
 
-func buildMessage(f scanner.File, h scanner.Hit) string {
-	var sb strings.Builder
-	sb.WriteString("助记词命中\n")
-	sb.WriteString("文件: " + f.Name + "\n")
-	sb.WriteString("路径: " + f.Path + "\n")
-	fmt.Fprintf(&sb, "词数: %d\n", h.Count)
-	sb.WriteString("词组: " + strings.Join(h.Words, " "))
-	return sb.String()
+	// Full buffer: push immediately so a burst does not wait for the interval.
+	if full {
+		e.FlushDigest(ctx)
+	}
 }
 
 func envStr(key, def string) string {

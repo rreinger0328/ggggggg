@@ -170,6 +170,20 @@ func tokenize(text string) []string {
 	return out
 }
 
+// countWordlistWords returns how many distinct tokens in text are BIP39 entries.
+//
+// The OCR prefilter uses this to decide whether an image is worth the expensive
+// crop tier. It is intentionally not a match test: a seed screen yields ten or
+// more list words even when the phrase itself cannot be assembled, while a
+// normal photo yields a few at most.
+func countWordlistWords(text string) int {
+	seen := make(map[string]struct{})
+	for _, tok := range tokenize(text) {
+		seen[tok] = struct{}{}
+	}
+	return len(seen)
+}
+
 // checksumOK runs the real BIP39 validation. Kept behind a small wrapper so the
 // dependency is swappable in tests.
 func checksumOK(phrase string) bool {

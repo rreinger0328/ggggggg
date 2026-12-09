@@ -21,11 +21,24 @@ services:
       SCAN_CONCURRENCY: ${SCAN_CONCURRENCY:-4}
       STATE_PATH: /state/state.json
       TZ: ${TZ:-Asia/Singapore}
+
+      # Processed images are moved here so a large daily intake does not fill
+      # the disk. Retain is in whole days; 0 keeps everything.
+      ARCHIVE_DIR: /archive
+      ARCHIVE_ON: ${ARCHIVE_ON:-true}
+      RETAIN_DAYS: ${RETAIN_DAYS:-2}
+      PRUNE_EVERY: ${PRUNE_EVERY:-1h}
+
+      # Hits are batched into summary messages instead of one push per hit.
+      DIGEST_SIZE: ${DIGEST_SIZE:-20}
+      DIGEST_INTERVAL: ${DIGEST_INTERVAL:-10m}
     volumes:
-      # Read-only: the scanner never writes to the library.
-      - ${PIC_DIR:-/data/pics}:/pics:ro
-      # Persists the incremental state across restarts and image updates.
+      # Writable: processed files are moved out of here into /archive.
+      - ${PIC_DIR:-/data/pics}:/pics
+      # Persistent state across restarts and image updates.
       - ./state:/state
+      # Archive parent. Lives on the host so it survives container rebuilds.
+      - ${ARCHIVE_HOST_DIR:-/data/archive}:/archive
     mem_limit: 1g
     tmpfs:
       # HEIC -> JPEG intermediates live in RAM and die with the file.
