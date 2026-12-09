@@ -39,8 +39,9 @@ type config struct {
 	pruneEvery time.Duration
 
 	// Digest: batch hits into summary messages.
-	digestSize int
-	digestGap  time.Duration
+	digestSize   int
+	digestGap    time.Duration
+	digestPhotos bool
 }
 
 func main() {
@@ -64,6 +65,7 @@ func main() {
 
 	flag.IntVar(&cfg.digestSize, "digest-size", envInt("DIGEST_SIZE", 20), "flush the digest at this many hits")
 	flag.DurationVar(&cfg.digestGap, "digest-interval", envDur("DIGEST_INTERVAL", 10*time.Minute), "flush the digest after this long")
+	flag.BoolVar(&cfg.digestPhotos, "digest-photos", envBool("DIGEST_PHOTOS", true), "attach the image to each hit")
 	flag.Parse()
 
 	if cfg.concurrency < 1 {
@@ -121,7 +123,7 @@ func run(cfg config) error {
 		cfg.dir, cfg.interval, cfg.concurrency, cfg.statePath, st.Len(), cfg.dryRun)
 	log.Printf("archive dir=%s enabled=%v retain=%dd prune_every=%s",
 		cfg.archiveDir, cfg.archiveOn, cfg.retainDays, cfg.pruneEvery)
-	log.Printf("digest size=%d interval=%s", cfg.digestSize, cfg.digestGap)
+	log.Printf("digest size=%d interval=%s photos=%v", cfg.digestSize, cfg.digestGap, cfg.digestPhotos)
 
 	var tg *notifier.Telegram
 	if !cfg.dryRun {
@@ -280,28 +282,39 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 
 		suspect := false
 		if hit {
-			for _, h := range r.hits {
+			for range r.hits {
 				st.Hits++
-				e.report(ctx, r.file, h)
 			}
 		} else if r.suspect != nil {
 			suspect = true
 			st.Suspects++
-			e.reportSuspect(ctx, r.file, r.suspect)
 		} else {
 			log.Printf("clean %s", r.file.Path)
 		}
 
 		e.st.Mark(r.file.Path, r.file.MTime, r.file.Size, hit || suspect, words)
 
-		// Move the file out after it is recorded. A move failure must not
-		// lose the result, so it is logged and the state stays written.
+		// Move the file out, then remember where it went. The digest sends the
+		// image later, so it must point at the post-move path or the attachment
+		// read fails with ENOENT.
+		imgPath := r.file.Path
 		if e.mover != nil && e.mover.Enabled {
-			if _, err := e.mover.Move(r.file.Path); err != nil {
+			if dst, err := e.mover.Move(r.file.Path); err != nil {
 				log.Printf("archive move failed for %s: %v", r.file.Path, err)
 			} else {
 				st.Moved++
+				if dst != "" {
+					imgPath = dst
+				}
 			}
+		}
+
+		if hit {
+			for _, h := range r.hits {
+				e.report(ctx, r.file, imgPath, h)
+			}
+		} else if suspect {
+			e.reportSuspect(ctx, r.file, imgPath, r.suspect)
 		}
 	}
 
@@ -309,8 +322,9 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 		return st, fmt.Errorf("save state: %w", err)
 	}
 
-	// Flush the digest when the batch filled it.
-	if e.digest != nil && e.digest.Len() >= e.cfg.digestSize {
+	// Flush the digest when the batch filled it. Total, not Len: suspected
+	// entries count toward the flush threshold too.
+	if e.digest != nil && e.digest.Total() >= e.cfg.digestSize {
 		e.FlushDigest(ctx)
 	}
 	return st, nil
@@ -318,7 +332,7 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 
 // FlushDigest sends whatever is buffered as one summary message.
 func (e *Engine) FlushDigest(ctx context.Context) {
-	if e.digest == nil || e.digest.Len() == 0 {
+	if e.digest == nil || e.digest.Total() == 0 {
 		return
 	}
 	if e.cfg.dryRun || e.tg == nil {
@@ -328,12 +342,13 @@ func (e *Engine) FlushDigest(ctx context.Context) {
 		}
 		return
 	}
-	n := e.digest.Len()
-	if _, err := e.digest.Send(ctx, e.tg, time.Now()); err != nil {
+	n := e.digest.Total()
+	res, err := e.digest.Send(ctx, e.tg, time.Now(), e.cfg.digestPhotos)
+	if err != nil {
 		log.Printf("digest push failed (%d queued): %v", n, err)
 		return
 	}
-	log.Printf("digest pushed: %d hits", n)
+	log.Printf("digest pushed: %d hits (photos=%d text=%d)", n, res.Photos, res.TextMessages)
 }
 
 // processFile converts if needed, OCRs, and matches. Temporary artefacts are
@@ -360,7 +375,7 @@ func (e *Engine) processFile(ctx context.Context, f scanner.File) ([]scanner.Hit
 }
 
 // report queues one confirmed hit into the digest.
-func (e *Engine) report(ctx context.Context, f scanner.File, h scanner.Hit) {
+func (e *Engine) report(ctx context.Context, f scanner.File, imgPath string, h scanner.Hit) {
 	if e.cfg.dryRun || e.tg == nil {
 		log.Printf("HIT (dry-run) %s (%d words)", f.Path, h.Count)
 		return
@@ -370,7 +385,7 @@ func (e *Engine) report(ctx context.Context, f scanner.File, h scanner.Hit) {
 	}
 	full := e.digest.Add(notifier.Entry{
 		File:  f.Name,
-		Path:  f.Path,
+		Path:  imgPath,
 		Words: h.Words,
 		Count: h.Count,
 		At:    time.Now(),
@@ -383,7 +398,7 @@ func (e *Engine) report(ctx context.Context, f scanner.File, h scanner.Hit) {
 }
 
 // reportSuspect queues a near-miss separately from confirmed hits.
-func (e *Engine) reportSuspect(ctx context.Context, f scanner.File, s *scanner.Suspicion) {
+func (e *Engine) reportSuspect(ctx context.Context, f scanner.File, imgPath string, s *scanner.Suspicion) {
 	if s == nil {
 		return
 	}
@@ -396,7 +411,7 @@ func (e *Engine) reportSuspect(ctx context.Context, f scanner.File, s *scanner.S
 	}
 	full := e.digest.AddSuspicious(notifier.Entry{
 		File:      f.Name,
-		Path:      f.Path,
+		Path:      imgPath,
 		Words:     s.Words,
 		Longest:   s.Longest,
 		ListWords: s.ListWords,

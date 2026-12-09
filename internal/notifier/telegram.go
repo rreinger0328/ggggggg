@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +51,110 @@ func (t *Telegram) Send(ctx context.Context, text string) error {
 // filename makes Telegram reject the whole message with 400, losing the batch.
 func (t *Telegram) SendHTML(ctx context.Context, text string) error {
 	return t.send(ctx, text, "HTML")
+}
+
+// SendPhoto uploads an image with an HTML caption.
+//
+// Uses multipart, not a URL reference: the file lives on local disk and there is
+// no public URL to hand Telegram. Caption limit is 1024 characters, shorter than
+// a text message, so callers must keep captions terse.
+func (t *Telegram) SendPhoto(ctx context.Context, path, caption string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read photo: %w", err)
+	}
+
+	const maxAttempts = 4
+	backoff := time.Second
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		t.throttle(ctx)
+
+		retryAfter, fatal, perr := t.postPhoto(ctx, filepath.Base(path), data, caption)
+		if perr == nil {
+			return nil
+		}
+		if fatal {
+			return perr
+		}
+		wait := backoff
+		if retryAfter > 0 {
+			wait = retryAfter + 500*time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		backoff *= 2
+	}
+	return fmt.Errorf("telegram sendPhoto failed after %d attempts", maxAttempts)
+}
+
+func (t *Telegram) postPhoto(ctx context.Context, name string, data []byte, caption string) (time.Duration, bool, error) {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+
+	if err := w.WriteField("chat_id", t.ChatID); err != nil {
+		return 0, true, err
+	}
+	if caption != "" {
+		if err := w.WriteField("caption", caption); err != nil {
+			return 0, true, err
+		}
+		if err := w.WriteField("parse_mode", "HTML"); err != nil {
+			return 0, true, err
+		}
+	}
+
+	part, err := w.CreateFormFile("photo", name)
+	if err != nil {
+		return 0, true, err
+	}
+	if _, err := part.Write(data); err != nil {
+		return 0, true, err
+	}
+	if err := w.Close(); err != nil {
+		return 0, true, err
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/sendPhoto", t.BaseURL, t.Token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return 0, true, err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+
+	resp, err := t.Client.Do(req)
+	if err != nil {
+		return 0, false, err
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+
+	if resp.StatusCode == http.StatusOK {
+		return 0, false, nil
+	}
+
+	var apiResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+		Parameters  struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	_ = json.Unmarshal(raw, &apiResp)
+
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return time.Duration(apiResp.Parameters.RetryAfter) * time.Second, false,
+			fmt.Errorf("telegram 429: %s", apiResp.Description)
+	case resp.StatusCode >= 500:
+		return 0, false, fmt.Errorf("telegram %d: %s", resp.StatusCode, apiResp.Description)
+	default:
+		return 0, true, fmt.Errorf("telegram %d: %s", resp.StatusCode, apiResp.Description)
+	}
 }
 
 func (t *Telegram) send(ctx context.Context, text, parseMode string) error {

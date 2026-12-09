@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -137,12 +138,8 @@ func (d *Digest) oldestLocked() time.Time {
 	return oldest
 }
 
-// Take drains the queue and renders one HTML message. Returns empty string when
+// Take drains the queue and renders one HTML summary. Returns empty string when
 // there is nothing to send.
-//
-// HTML mode gives the two tiers real visual separation; every value that comes
-// from a filename is escaped, because a name with '<' would otherwise break the
-// whole message and produce a 400 from Telegram.
 func (d *Digest) Take(now time.Time) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -156,12 +153,25 @@ func (d *Digest) Take(now time.Time) string {
 	d.suspects = nil
 	d.lastAt = now
 
+	return renderText(confirmed, suspects, d.MaxEntries, d.WordsPerLine)
+}
+
+// renderText builds the combined summary message.
+//
+// HTML mode gives the two tiers real visual separation; every value that comes
+// from a filename is escaped, because a name with '<' would otherwise break the
+// whole message and produce a 400 from Telegram.
+func renderText(confirmed, suspects []Entry, max, perLine int) string {
+	if len(confirmed) == 0 && len(suspects) == 0 {
+		return ""
+	}
+
 	var sb strings.Builder
 
 	if len(confirmed) > 0 {
 		fmt.Fprintf(&sb, "<b>🔴 确认命中 · %d 张</b>\n", len(confirmed))
 		sb.WriteString("<code>━━━━━━━━━━━━━━━━━━</code>\n")
-		writeConfirmed(&sb, confirmed, d.MaxEntries, d.WordsPerLine)
+		writeConfirmed(&sb, confirmed, max, perLine)
 	}
 
 	if len(suspects) > 0 {
@@ -170,7 +180,7 @@ func (d *Digest) Take(now time.Time) string {
 		}
 		fmt.Fprintf(&sb, "<b>🟡 疑似命中 · %d 张</b>\n", len(suspects))
 		sb.WriteString("<code>━━━━━━━━━━━━━━━━━━</code>\n")
-		writeSuspected(&sb, suspects, d.MaxEntries)
+		writeSuspected(&sb, suspects, max)
 		sb.WriteString("\n<i>疑似项未通过校验，请看原图确认</i>\n")
 	}
 
@@ -261,25 +271,137 @@ func stamp(t time.Time) string {
 	return t.Format("15:04")
 }
 
-// Send flushes the digest through a Telegram sender. Safe to call when nothing
-// is queued.
-func (d *Digest) Send(ctx context.Context, tg *Telegram, now time.Time) (int, error) {
+// SendResult reports what one flush pushed.
+type SendResult struct {
+	TextMessages int
+	Photos       int
+}
+
+// Send flushes the digest. When attachImages is set, each entry is sent as a
+// photo with its own caption rather than folded into one summary.
+//
+// Per-entry photos are the only arrangement that works once images are
+// attached: a Telegram media group carries a caption of 1024 characters total,
+// which is not enough for several phrases plus filenames. Sending one photo per
+// hit also keeps each phrase visually bound to the image it came from.
+func (d *Digest) Send(ctx context.Context, tg *Telegram, now time.Time, attachImages bool) (SendResult, error) {
+	var out SendResult
+
 	d.mu.Lock()
-	n := d.total()
+	if d.total() == 0 {
+		d.mu.Unlock()
+		return out, nil
+	}
+	confirmed := d.entries
+	suspects := d.suspects
+	d.entries = nil
+	d.suspects = nil
+	d.lastAt = now
+	perLine := d.WordsPerLine
+	max := d.MaxEntries
 	d.mu.Unlock()
-	if n == 0 {
-		return 0, nil
+
+	if tg == nil {
+		return out, nil
 	}
 
-	msg := d.Take(now)
-	if msg == "" {
-		return 0, nil
+	if attachImages {
+		out.Photos, out.TextMessages, _ = d.sendWithPhotos(ctx, tg, confirmed, suspects, max, perLine)
+		return out, nil
 	}
-	if tg == nil {
-		return 0, nil
+
+	msg := renderText(confirmed, suspects, max, perLine)
+	if msg == "" {
+		return out, nil
 	}
 	if err := tg.SendHTML(ctx, msg); err != nil {
-		return 0, err
+		return out, err
 	}
-	return n, nil
+	out.TextMessages = 1
+	return out, nil
+}
+
+// sendWithPhotos pushes one image per entry. Entries without a readable image
+// fall back to a text line so nothing is silently dropped.
+func (d *Digest) sendWithPhotos(ctx context.Context, tg *Telegram,
+	confirmed, suspects []Entry, max, perLine int) (photos, texts int, err error) {
+
+	send := func(e Entry, confirm bool) error {
+		caption := renderOne(e, confirm, perLine)
+		if e.Path != "" {
+			if _, statErr := os.Stat(e.Path); statErr == nil {
+				if perr := tg.SendPhoto(ctx, e.Path, caption); perr != nil {
+					// Image failed but the caption still matters: fall back.
+					if terr := tg.SendHTML(ctx, caption); terr != nil {
+						return perr
+					}
+					texts++
+					return nil
+				}
+				photos++
+				return nil
+			}
+		}
+		if terr := tg.SendHTML(ctx, caption); terr != nil {
+			return terr
+		}
+		texts++
+		return nil
+	}
+
+	cShown, cOmitted := cut(confirmed, max)
+	for _, e := range cShown {
+		if err := send(e, true); err != nil {
+			return photos, texts, err
+		}
+	}
+	sShown, sOmitted := cut(suspects, max)
+	for _, e := range sShown {
+		if err := send(e, false); err != nil {
+			return photos, texts, err
+		}
+	}
+
+	// Report anything the per-section cap hid.
+	if cOmitted > 0 || sOmitted > 0 {
+		var sb strings.Builder
+		if cOmitted > 0 {
+			fmt.Fprintf(&sb, "另有 %d 条确认命中未推送（超出单条上限）\n", cOmitted)
+		}
+		if sOmitted > 0 {
+			fmt.Fprintf(&sb, "另有 %d 条疑似命中未推送（超出单条上限）\n", sOmitted)
+		}
+		if err := tg.SendHTML(ctx, sb.String()); err != nil {
+			return photos, texts, err
+		}
+		texts++
+	}
+	return photos, texts, nil
+}
+
+// renderOne builds the caption for a single entry.
+func renderOne(e Entry, confirm bool, perLine int) string {
+	var sb strings.Builder
+	if confirm {
+		fmt.Fprintf(&sb, "<b>🔴 确认命中</b>\n📸 <b>%s</b>\n", html.EscapeString(e.File))
+		fmt.Fprintf(&sb, "<code>%d 词</code> · %s\n", e.Count, stamp(e.At))
+		writePhrase(&sb, e.Words, perLine)
+		return sb.String()
+	}
+
+	fmt.Fprintf(&sb, "<b>🟡 疑似命中</b>\n📸 <b>%s</b>\n", html.EscapeString(e.File))
+	missing := 0
+	if e.ListWords > 0 && e.Longest > 0 && e.Longest < 12 {
+		missing = 12 - e.Longest
+	}
+	fmt.Fprintf(&sb, "<code>识别到 %d 词</code>", e.ListWords)
+	if missing > 0 {
+		fmt.Fprintf(&sb, " · <code>缺 %d 词</code>", missing)
+	} else if e.Longest >= 12 {
+		sb.WriteString(" · <code>有词被认错</code>")
+	}
+	sb.WriteString("\n")
+	writePhrase(&sb, e.Words, 4)
+	sb.WriteString("<i>未通过校验，请看图确认</i>")
+	return sb.String()
 }

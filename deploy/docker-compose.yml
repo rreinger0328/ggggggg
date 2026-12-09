@@ -34,6 +34,9 @@ services:
       # Hits are batched into summary messages instead of one push per hit.
       DIGEST_SIZE: ${DIGEST_SIZE:-20}
       DIGEST_INTERVAL: ${DIGEST_INTERVAL:-10m}
+      # Attach the image to each hit. Sent one photo per entry: a media group
+      # caps its caption at 1024 characters, too short for several phrases.
+      DIGEST_PHOTOS: ${DIGEST_PHOTOS:-true}
     volumes:
       # Writable: processed files are moved out of here into /archive.
       - ${PIC_DIR:-/data/pics}:/pics

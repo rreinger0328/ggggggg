@@ -1,7 +1,14 @@
 package notifier
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -220,11 +227,83 @@ func TestDigestDue(t *testing.T) {
 
 func TestDigestSendNoopWhenEmpty(t *testing.T) {
 	d := NewDigest()
-	n, err := d.Send(nil, nil, time.Now())
+	res, err := d.Send(nil, nil, time.Now(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Fatalf("sent %d from an empty digest", n)
+	if res.Photos != 0 || res.TextMessages != 0 {
+		t.Fatalf("sent %+v from an empty digest", res)
+	}
+}
+
+// With photos enabled, each entry becomes one image message; the caption must
+// carry only that entry's phrase.
+func TestDigestSendPhotoMode(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "pic.png")
+	if err := os.WriteFile(img, []byte("png-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var photos, texts int32
+	var captions []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendPhoto") {
+			atomic.AddInt32(&photos, 1)
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				t.Errorf("parse multipart: %v", err)
+			}
+			mu.Lock()
+			captions = append(captions, r.FormValue("caption"))
+			mu.Unlock()
+			w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		atomic.AddInt32(&texts, 1)
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tg := New("t", "1")
+	tg.BaseURL = srv.URL
+	tg.MinGap = 0
+
+	d := NewDigest()
+	d.FlushAt = 100
+	d.Add(Entry{File: "A.HEIC", Path: img, Count: 12,
+		Words: []string{"abandon", "ability", "able"}})
+	d.AddSuspicious(Entry{File: "B.HEIC", Path: img, Longest: 10, ListWords: 14,
+		Words: []string{"acoustic", "absent"}})
+	d.Add(Entry{File: "MISSING.HEIC", Path: filepath.Join(dir, "nope.png"), Count: 12,
+		Words: []string{"zoo"}})
+
+	res, err := d.Send(context.Background(), tg, time.Now(), true)
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if res.Photos != 2 {
+		t.Fatalf("photos=%d want 2", res.Photos)
+	}
+	// The entry whose file is gone must still be delivered as text.
+	if res.TextMessages != 1 {
+		t.Fatalf("texts=%d want 1 (fallback for missing file)", res.TextMessages)
+	}
+	if atomic.LoadInt32(&texts) != 1 {
+		t.Fatalf("multipart count wrong: photos=%d texts=%d",
+			atomic.LoadInt32(&photos), atomic.LoadInt32(&texts))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captions) != 2 {
+		t.Fatalf("captions=%d want 2", len(captions))
+	}
+	if !strings.Contains(captions[0], "确认命中") || !strings.Contains(captions[0], "A.HEIC") {
+		t.Fatalf("bad confirmed caption: %q", captions[0])
+	}
+	if !strings.Contains(captions[1], "疑似命中") || !strings.Contains(captions[1], "缺 2 词") {
+		t.Fatalf("bad suspected caption: %q", captions[1])
 	}
 }
