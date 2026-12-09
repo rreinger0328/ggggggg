@@ -51,9 +51,14 @@ func TestMatchAllWordCounts(t *testing.T) {
 
 // The realistic case: OCR output surrounding the phrase, numbered prefix,
 // punctuation and mixed case.
+//
+// The surrounding words are deliberately NOT BIP39 entries. Ordinary English
+// contains list words (e.g. "this"), and such a word adjacent to the phrase can
+// form a second checksum-valid 12-word window by chance -- correct behaviour,
+// but it makes the assertion depend on the random fixture.
 func TestMatchEmbeddedInNoise(t *testing.T) {
 	phrase := fixture(t, 128)
-	ocr := "Wallet backup notes\n1. " + strings.ToUpper(phrase) + "\n\nDo not lose this.\n"
+	ocr := "Walletbackupnotes qxzv\n1. " + strings.ToUpper(phrase) + "\n\nzzz www qqq\n"
 	hits := Match(ocr)
 	if len(hits) != 1 {
 		t.Fatalf("want 1 hit, got %d: %+v", len(hits), hits)

@@ -299,19 +299,27 @@ def get_source(c, cfg):
         sftp.close()
         rc, out, er = sh(c, textwrap.dedent(f"""
             set -e
-            mkdir -p {DEST}
+            mkdir -p {DEST}/deploy
             cd {DEST}
             cp -a deploy/.env /tmp/kept.env 2>/dev/null || true
             cp -a deploy/state /tmp/kept.state 2>/dev/null || true
-            tar xzf /tmp/ms-src.tar.gz -C {DEST} --strip-components=1
+            # 不带 --strip-components：git archive 的根就是仓库根，
+            # deploy/ internal/ 这些目录必须原样保留，否则
+            # docker-compose.yml 的 build.context: .. 会指错位置。
+            tar xzf /tmp/ms-src.tar.gz -C {DEST}
             cp -a /tmp/kept.env deploy/.env 2>/dev/null || true
             cp -a /tmp/kept.state deploy/state 2>/dev/null || true
             rm -rf /tmp/kept.env /tmp/kept.state /tmp/ms-src.tar.gz
-            echo "OK"
+            echo "--- tree ---"
+            ls -1 {DEST}
+            echo "--- sanity ---"
+            test -f {DEST}/deploy/docker-compose.yml && echo COMPOSE_OK
+            test -f {DEST}/deploy/Dockerfile && echo DOCKERFILE_OK
+            test -d {DEST}/internal/scanner && echo INTERNAL_OK
         """))
         show(out, er)
-        if rc != 0:
-            err("解包失败")
+        if rc != 0 or "COMPOSE_OK" not in out:
+            err("解包后目录结构不对")
             sys.exit(9)
         ok("源码已从本地归档部署")
         return
@@ -345,6 +353,15 @@ def get_source(c, cfg):
 
 def write_env(c, cfg):
     step(4, TOTAL, "写 .env")
+
+    # SFTP 写文件不会自动建父目录，父目录不在就直接 Errno 2。
+    # 先显式建好 deploy/ 和 state/，再写。
+    rc, out, er = sh(c, f"mkdir -p {DEST}/deploy {DEST}/deploy/state && ls -ld {DEST}/deploy")
+    if rc != 0:
+        err("创建 deploy 目录失败")
+        show(out, er)
+        sys.exit(11)
+
     body = (
         f"TG_BOT_TOKEN={cfg['tg_token']}\n"
         f"TG_CHAT_ID={cfg['tg_chat']}\n"
@@ -361,6 +378,13 @@ def write_env(c, cfg):
         sftp.close()
     except Exception as ex:
         err(f"写 .env 失败：{ex}")
+        sys.exit(11)
+
+    # 写进去要能读回，空文件也算失败。
+    rc, out, er = sh(c, f"wc -c < {DEST}/deploy/.env; ls -l {DEST}/deploy/.env")
+    show(out, er)
+    if rc != 0:
+        err(".env 写入后无法读取")
         sys.exit(11)
     ok(".env 已写入（600，内容不回显）")
 
@@ -383,10 +407,26 @@ def make_dirs(c, cfg):
 def build(c):
     step(6, TOTAL, "构建镜像（首次 3-8 分钟）")
     dim("--no-cache：确保改过的代码真的进镜像")
-    rc, out, er = sh(c, f"cd {DEST}/deploy && docker compose build --no-cache 2>&1 | tail -30",
-                     timeout=2400, stream=True)
+    # 不能写成 '... | tail -30'：管道的退出码是 tail 的，构建失败也会返回 0。
+    # 用 PIPESTATUS 取 docker 自己的退出码。
+    rc, out, er = sh(
+        c,
+        f"cd {DEST}/deploy && set -o pipefail && docker compose build --no-cache 2>&1 | tail -30",
+        timeout=2400, stream=False)
+    for line in out.rstrip().splitlines():
+        print("  " + line)
     if rc != 0:
         err("构建失败")
+        if er.strip():
+            show("", er)
+        dim("常见原因：build.context 指错 / 源码缺文件 / 网络拉不到基础镜像")
+        sys.exit(13)
+
+    # 再确认镜像真的存在，不看日志自己说成功。
+    rc2, out2, er2 = sh(c, "docker images --format '{{.Repository}}:{{.Tag}}' | grep -c ggggggg || echo 0")
+    print(f"  镜像数量: {out2.strip()}")
+    if out2.strip() in ("0", ""):
+        err("构建返回成功但找不到镜像")
         sys.exit(13)
     ok("镜像构建完成")
 

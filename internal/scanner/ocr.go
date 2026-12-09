@@ -5,8 +5,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
-	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"os"
@@ -27,6 +25,14 @@ type Tesseract struct {
 	Langs   string
 	PSM     []int
 	Timeout time.Duration
+
+	// Regions enables the crop pass. Each entry costs one OCR run on a cropped,
+	// upscaled, sharpened copy of the image. Nil disables it.
+	Regions []Region
+	// RegionScale is the upscale factor for cropped regions.
+	RegionScale int
+	// MaxTotal caps the wall time spent OCRing a single image across all passes.
+	MaxTotal time.Duration
 }
 
 func NewTesseract() *Tesseract {
@@ -35,16 +41,25 @@ func NewTesseract() *Tesseract {
 		bin = p
 	}
 	return &Tesseract{
-		Bin:     bin,
-		Langs:   "eng",
-		PSM:     []int{6, 4, 11},
-		Timeout: 60 * time.Second,
+		Bin:         bin,
+		Langs:       "eng",
+		PSM:         []int{6, 4, 11},
+		Timeout:     60 * time.Second,
+		Regions:     SeedRegions,
+		RegionScale: 3,
+		MaxTotal:    120 * time.Second,
 	}
 }
 
 func (t *Tesseract) Available() bool {
 	_, err := exec.LookPath(t.Bin)
 	return err == nil
+}
+
+type ocrPass struct {
+	path string
+	psm  int
+	desc string
 }
 
 // Text runs every configured pass and concatenates the results, separated by a
@@ -57,43 +72,65 @@ func (t *Tesseract) Available() bool {
 const PassSeparator = "~~~pass~~~"
 
 func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
+	// Overall deadline: a dense photo can otherwise run every pass and take
+	// minutes per file. Partial results are still useful.
+	if t.MaxTotal > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.MaxTotal)
+		defer cancel()
+	}
+
 	var sb strings.Builder
 	var lastErr error
 	ok := 0
+	total := 0
 
-	passes := make([]struct {
-		path string
-		psm  int
-	}, 0, len(t.PSM)+1)
-
-	for _, psm := range t.PSM {
-		passes = append(passes, struct {
-			path string
-			psm  int
-		}{imgPath, psm})
-	}
-
-	// Binarised + upscaled variant defeats the low-contrast screenshot case.
-	if bmp, err := preprocess(imgPath); err == nil {
-		defer os.Remove(bmp)
-		passes = append(passes, struct {
-			path string
-			psm  int
-		}{bmp, 6})
-	}
-
-	for i, p := range passes {
+	emit := func(p ocrPass) {
+		total++
 		txt, err := t.run(ctx, p.path, p.psm)
 		if err != nil {
 			lastErr = err
-			continue
+			return
 		}
 		ok++
-		if i > 0 {
+		if ok > 1 {
 			sb.WriteString("\n" + PassSeparator + "\n")
 		}
 		sb.WriteString(txt)
 		sb.WriteString("\n")
+	}
+
+	// Pass 1: the full image at every configured PSM. Cheapest, and covers
+	// clean screenshots outright.
+	for _, psm := range t.PSM {
+		if ctx.Err() != nil {
+			break
+		}
+		emit(ocrPass{imgPath, psm, fmt.Sprintf("full-psm%d", psm)})
+	}
+
+	// Pass 2: full image, greyscale + autocontrast + 2x + sharpen.
+	if ctx.Err() == nil {
+		if p, cleanup, err := t.renderFull(imgPath, 2); err == nil {
+			defer cleanup()
+			emit(ocrPass{p, 6, "full-enhanced"})
+		}
+	}
+
+	// Pass 3: crop candidates. A photo of a seed screen has the word grid
+	// somewhere in the middle band; cropping to it removes the chrome that
+	// makes tesseract hallucinate. This is the pass that recovers images the
+	// full-frame runs cannot read.
+	if len(t.Regions) > 0 {
+		if p, cleanup, err := t.renderRegions(imgPath); err == nil {
+			for _, item := range p {
+				if ctx.Err() != nil {
+					break
+				}
+				emit(ocrPass{item.path, 6, item.desc})
+			}
+			cleanup()
+		}
 	}
 
 	if ok == 0 {
@@ -103,6 +140,94 @@ func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
 		return "", lastErr
 	}
 	return sb.String(), nil
+}
+
+// renderFull writes a contrast-stretched, scaled, sharpened copy of the image.
+func (t *Tesseract) renderFull(imgPath string, scale int) (string, func(), error) {
+	f, err := os.Open(imgPath)
+	if err != nil {
+		return "", func() {}, err
+	}
+	defer f.Close()
+
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return "", func() {}, err
+	}
+
+	// Cap the long edge so a 12MP photo at 2x does not blow memory.
+	b := src.Bounds()
+	maxLong := 6000
+	s := scale
+	if b.Dx()*s > maxLong || b.Dy()*s > maxLong {
+		s = 1
+	}
+
+	g := grayWithPadding(src, s, 100)
+	unsharp(g, 2, 150)
+
+	p, err := writePNG(g)
+	return p, func() { os.Remove(p) }, err
+}
+
+// regionImage is one rendered crop.
+type regionImage struct {
+	path string
+	desc string
+}
+
+// renderRegions writes one PNG per crop candidate.
+func (t *Tesseract) renderRegions(imgPath string) ([]regionImage, func(), error) {
+	f, err := os.Open(imgPath)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	defer f.Close()
+
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return nil, func() {}, err
+	}
+
+	scale := t.RegionScale
+	if scale < 2 {
+		scale = 2
+	}
+
+	out := make([]regionImage, 0, len(t.Regions))
+	cleanup := func() {
+		for _, r := range out {
+			os.Remove(r.path)
+		}
+	}
+
+	for _, rg := range t.Regions {
+		sub := cropRegion(src, rg)
+		g := grayWithPadding(sub, scale, 100)
+		unsharp(g, 2, 200)
+
+		p, werr := writePNG(g)
+		if werr != nil {
+			cleanup()
+			return nil, func() {}, werr
+		}
+		out = append(out, regionImage{path: p, desc: rg.Name})
+	}
+	return out, cleanup, nil
+}
+
+func writePNG(img image.Image) (string, error) {
+	f, err := os.CreateTemp("", "ocr-*.png")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 func (t *Tesseract) run(parent context.Context, imgPath string, psm int) (string, error) {
@@ -123,76 +248,6 @@ func (t *Tesseract) run(parent context.Context, imgPath string, psm int) (string
 		return "", fmt.Errorf("tesseract psm=%d: %v: %s", psm, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
-}
-
-// preprocess produces a greyscale, thresholded, 2x upscaled PNG. Upscaling with
-// nearest neighbour keeps glyph edges hard, which tesseract likes.
-func preprocess(imgPath string) (string, error) {
-	f, err := os.Open(imgPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	src, _, err := image.Decode(f)
-	if err != nil {
-		return "", err
-	}
-
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	if w == 0 || h == 0 {
-		return "", fmt.Errorf("empty image")
-	}
-
-	// Guard: a 12MP photo upscaled 2x is 48MP of RGBA. Cap the long edge at
-	// 6000px after scaling so memory stays bounded on dense batches.
-	const maxLong = 6000
-	scale := 2
-	if w*scale > maxLong || h*scale > maxLong {
-		scale = 1
-	}
-
-	dst := image.NewGray(image.Rect(0, 0, w*scale, h*scale))
-	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.Gray{Y: 255}), image.Point{}, draw.Src)
-
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			r, g, bb, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			// Premultiplied straight-alpha composite onto white.
-			if a != 0 && a != 0xffff {
-				r = r * 0xffff / a
-				g = g * 0xffff / a
-				bb = bb * 0xffff / a
-			}
-			lum := (299*uint32(r) + 587*uint32(g) + 114*uint32(bb)) / 1000
-			v := uint8(lum >> 8)
-			if v > 140 {
-				v = 255
-			} else {
-				v = 0
-			}
-			for dy := 0; dy < scale; dy++ {
-				row := dst.PixOffset(x*scale, y*scale+dy)
-				for dx := 0; dx < scale; dx++ {
-					dst.Pix[row+dx] = v
-				}
-			}
-		}
-	}
-
-	outF, err := os.CreateTemp("", "ocr-*.png")
-	if err != nil {
-		return "", err
-	}
-	out := outF.Name()
-	defer outF.Close()
-
-	if err := png.Encode(outF, dst); err != nil {
-		os.Remove(out)
-		return "", err
-	}
-	return out, nil
 }
 
 // thumbnail is unused by the current push path (no photo upload) but keeps a
