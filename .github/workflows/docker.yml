@@ -80,9 +80,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Prove the image actually carries both OCR backends and runs. Runs the
+      # first tag metadata produced, and only for amd64 on a native runner.
       - name: Smoke test the image
         if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
         run: |
-          docker run --rm ghcr.io/${{ github.repository }}:sha-$(git rev-parse --short HEAD) -h || true
-          docker run --rm --entrypoint sh ghcr.io/${{ github.repository }}:sha-$(git rev-parse --short HEAD) \
-            -c 'heif-convert --version; tesseract --version | head -1; scanner -h 2>&1 | head -3'
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker run --rm --platform linux/amd64 --entrypoint sh "$IMAGE" -c '
+            set -e
+            heif-convert --version
+            tesseract --version | head -1
+            scanner -h 2>&1 | head -3
+          '
+          echo "image ok: $IMAGE"

@@ -1,6 +1,8 @@
 services:
   mnemonic-scanner:
-    image: ghcr.io/foqopjek-cell/ggg:latest
+    # Published by the docker workflow to GHCR from the repo that owns it.
+    # While the package is private the server must run: docker login ghcr.io
+    image: ghcr.io/rreinger0328/ggggggg:latest
     # To build locally instead of pulling, comment out `image:` and uncomment:
     # build:
     #   context: ..

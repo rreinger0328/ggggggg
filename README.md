@@ -106,11 +106,13 @@ export TG_CHAT_ID=123456789
 `.github/workflows/docker.yml`：每次 push 到任意分支跑 `go vet` + `go test`，通过后构建 `linux/amd64` 和 `linux/arm64` 双架构镜像。推送到默认分支时发布到 GHCR：
 
 ```
-ghcr.io/foqopjek-cell/ggg:latest
-ghcr.io/foqopjek-cell/ggg:sha-<short>
+ghcr.io/rreinger0328/ggggggg:latest
+ghcr.io/rreinger0328/ggggggg:sha-<short>
 ```
 
-PR 只构建不推送。首次推送后需要在 GitHub 仓库 Settings → Packages 里把镜像设为 public，服务器才能免登录拉取（或 `docker login ghcr.io`）。
+构建完成后 workflow 会拉回镜像做一次 smoke test，确认 `heif-convert` 和 `tesseract` 都在 PATH 上、`scanner -h` 能跑，否则整个 job 失败。
+
+PR 只构建不推送。首次推送后镜像默认私有，服务器拉取需要 `docker login ghcr.io`，或去仓库 Settings → Packages 把镜像设为 public。
 
 ## 开发
 
