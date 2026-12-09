@@ -45,13 +45,21 @@ func NewTesseract() *Tesseract {
 		bin = p
 	}
 	return &Tesseract{
-		Bin:              bin,
-		Langs:            "eng",
-		PSM:              []int{6, 4, 11},
-		Timeout:          60 * time.Second,
-		Regions:          SeedRegions,
-		RegionScale:      3,
-		MaxTotal:         180 * time.Second,
+		Bin:   bin,
+		Langs: "eng",
+		// psm 6 (block) catches the common case; 11 is last because sparse-text
+		// mode is by far the most expensive on a large photo.
+		PSM:     []int{6, 4, 11},
+		Timeout: 45 * time.Second,
+		// 8 vCPU / 16 GB target: four workers, each peaking around 200-300 MB
+		// while a crop at 2x is encoded, plus the scratch tmpfs.
+		Regions:     SeedRegions,
+		RegionScale: 2,
+		// Wall clock per image. Four workers at this cap keep throughput
+		// predictable under load: 10k images/day needs ~5h at 7s per image.
+		MaxTotal: 90 * time.Second,
+		// Prefilter floor. Below six list words the crop tier cannot help:
+		// twelve-word phrases need at least that many to be present.
 		MinWordsForCrops: 6,
 	}
 }
@@ -99,7 +107,7 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, string,
 			if ctx.Err() != nil || expired() {
 				return nil
 			}
-			txt, err := t.run(ctx, p.path, p.psm)
+			txt, err := t.run(ctx, p.path, p.psm, deadline)
 			if err != nil {
 				lastErr = err
 				continue
@@ -140,7 +148,7 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, string,
 		}
 		return nil, all.String(), nil
 	}
-	if !t.looksLikeWordGrid(ctx, imgPath) {
+	if !t.looksLikeWordGrid(ctx, imgPath, deadline) {
 		return nil, all.String(), nil
 	}
 
@@ -168,11 +176,11 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, string,
 // One cheap OCR run on the raw image: no rendering, no extra passes. A photo of
 // a beach yields a handful of list words at most ("see", "out", "this"), while a
 // seed screen yields ten or more.
-func (t *Tesseract) looksLikeWordGrid(ctx context.Context, imgPath string) bool {
+func (t *Tesseract) looksLikeWordGrid(ctx context.Context, imgPath string, deadline time.Time) bool {
 	if t.MinWordsForCrops <= 0 {
 		return true
 	}
-	txt, err := t.run(ctx, imgPath, 6)
+	txt, err := t.run(ctx, imgPath, 6, deadline)
 	if err != nil {
 		return false
 	}
@@ -182,6 +190,11 @@ func (t *Tesseract) looksLikeWordGrid(ctx context.Context, imgPath string) bool 
 // Text runs the fast tier and concatenates the results, separated by the pass
 // sentinel. Used where the caller wants the raw OCR text rather than matches.
 func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
+	deadline := time.Time{}
+	if t.MaxTotal > 0 {
+		deadline = time.Now().Add(t.MaxTotal)
+	}
+
 	var sb strings.Builder
 	var lastErr error
 	ok := 0
@@ -207,7 +220,10 @@ func (t *Tesseract) Text(ctx context.Context, imgPath string) (string, error) {
 		if ctx.Err() != nil {
 			break
 		}
-		txt, err := t.run(ctx, p.path, p.psm)
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			break
+		}
+		txt, err := t.run(ctx, p.path, p.psm, deadline)
 		if err != nil {
 			lastErr = err
 			continue
@@ -317,8 +333,24 @@ func writePNG(img image.Image) (string, error) {
 	return name, nil
 }
 
-func (t *Tesseract) run(parent context.Context, imgPath string, psm int) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, t.Timeout)
+// run executes one tesseract pass, bounded by both the per-pass timeout and the
+// caller's overall deadline.
+//
+// The overall deadline matters: a per-pass 60s limit alone lets an image spend
+// 60s on each of ten passes when the machine is loaded, so MaxTotal must
+// actually shorten later passes rather than only being checked between them.
+func (t *Tesseract) run(parent context.Context, imgPath string, psm int, deadline time.Time) (string, error) {
+	timeout := t.Timeout
+	if !deadline.IsZero() {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return "", errBudgetExhausted
+		}
+		if remain < timeout {
+			timeout = remain
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	args := []string{imgPath, "stdout", "-l", t.Langs, "--psm", fmt.Sprintf("%d", psm)}
@@ -329,13 +361,25 @@ func (t *Tesseract) run(parent context.Context, imgPath string, psm int) (string
 
 	err := cmd.Run()
 	if err != nil {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("tesseract timeout psm=%d", psm)
+		if deadline.IsZero() || time.Now().Before(deadline) {
+			if parent.Err() != nil {
+				return "", parent.Err()
+			}
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("tesseract timeout psm=%d after %s", psm, timeout.Round(time.Millisecond))
+		}
+		if ctx.Err() == context.Canceled {
+			return "", ctx.Err()
 		}
 		return "", fmt.Errorf("tesseract psm=%d: %v: %s", psm, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
 }
+
+// errBudgetExhausted means the per-image wall clock ran out before this pass
+// could start. Callers treat it like a timeout: partial results are still used.
+var errBudgetExhausted = fmt.Errorf("image budget exhausted")
 
 // thumbnail is unused by the current push path (no photo upload) but keeps a
 // JPEG decoder warm for format checks in tests.

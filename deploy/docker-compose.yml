@@ -18,7 +18,9 @@ services:
       TG_CHAT_ID: ${TG_CHAT_ID}
       SCAN_DIR: /pics
       SCAN_INTERVAL: ${SCAN_INTERVAL:-5m}
-      SCAN_CONCURRENCY: ${SCAN_CONCURRENCY:-4}
+      # Workers = vCPU - 1. tesseract is CPU-bound, so going past the core
+      # count does not add throughput, it makes every call hit its timeout.
+      SCAN_CONCURRENCY: ${SCAN_CONCURRENCY:-3}
       STATE_PATH: /state/state.json
       TZ: ${TZ:-Asia/Singapore}
 
@@ -39,10 +41,16 @@ services:
       - ./state:/state
       # Archive parent. Lives on the host so it survives container rebuilds.
       - ${ARCHIVE_HOST_DIR:-/data/archive}:/archive
-    mem_limit: 1g
+    # Sized for 8 vCPU / 16 GB. OCR is CPU-bound: limit cpus, not just memory.
+    # A limit that is too tight does not slow the job down, it makes every
+    # tesseract call hit its timeout and the image is reported as an error.
+    # On a smaller box, set MEM_LIMIT / CPU_LIMIT in .env instead of editing
+    # this file; four-worker defaults on 8 C, three on 4 C.
+    mem_limit: ${MEM_LIMIT:-6g}
+    cpus: ${CPU_LIMIT:-6.0}
     tmpfs:
-      # HEIC -> JPEG intermediates live in RAM and die with the file.
-      - /tmp:size=512m
+      # HEIC -> JPEG and cropped PNGs live in RAM and die with the file.
+      - /tmp:size=2g
     logging:
       driver: json-file
       options:
