@@ -180,10 +180,14 @@ func TestCycleEndToEnd(t *testing.T) {
 	if !strings.Contains(msg, "IMG_0001.HEIC") {
 		t.Fatalf("message missing filename:\n%s", msg)
 	}
-	if !strings.Contains(msg, phrase) {
-		t.Fatalf("message missing full mnemonic:\n%s", msg)
+	// The phrase wraps across lines for readability, so check every word is
+	// present rather than matching the whole string.
+	for _, w := range strings.Fields(phrase) {
+		if !strings.Contains(msg, w) {
+			t.Fatalf("message missing word %q:\n%s", w, msg)
+		}
 	}
-	if !strings.Contains(msg, "12词") {
+	if !strings.Contains(msg, "12 词") {
 		t.Fatalf("message missing word count:\n%s", msg)
 	}
 

@@ -37,16 +37,27 @@ func New(token, chatID string) *Telegram {
 	}
 }
 
-// Send posts plain text. parse_mode is deliberately omitted: mnemonic words are
-// safe, but filenames are not, and a stray '_' would 400 the whole message.
+// Send posts plain text. Kept for callers that do not need formatting.
 func (t *Telegram) Send(ctx context.Context, text string) error {
+	return t.send(ctx, text, "")
+}
+
+// SendHTML posts text with HTML formatting enabled.
+//
+// Every caller must escape its own values: an unescaped '<' or '&' in a
+// filename makes Telegram reject the whole message with 400, losing the batch.
+func (t *Telegram) SendHTML(ctx context.Context, text string) error {
+	return t.send(ctx, text, "HTML")
+}
+
+func (t *Telegram) send(ctx context.Context, text, parseMode string) error {
 	const maxAttempts = 4
 	var backoff = time.Second
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		t.throttle(ctx)
 
-		err, retryAfter, fatal := t.post(ctx, text)
+		err, retryAfter, fatal := t.post(ctx, text, parseMode)
 		if err == nil {
 			return nil
 		}
@@ -83,7 +94,7 @@ func (t *Telegram) throttle(ctx context.Context) {
 	t.last = time.Now()
 }
 
-func (t *Telegram) post(ctx context.Context, text string) (err error, retryAfter time.Duration, fatal bool) {
+func (t *Telegram) post(ctx context.Context, text, parseMode string) (err error, retryAfter time.Duration, fatal bool) {
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", t.BaseURL, t.Token)
 
 	// Chunk at 4096 runes, the API limit. Mnemonic + filename never gets there,
@@ -93,6 +104,9 @@ func (t *Telegram) post(ctx context.Context, text string) (err error, retryAfter
 		form.Set("chat_id", t.ChatID)
 		form.Set("text", chunk)
 		form.Set("disable_web_page_preview", "true")
+		if parseMode != "" {
+			form.Set("parse_mode", parseMode)
+		}
 
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost,
 			endpoint, bytes.NewBufferString(form.Encode()))

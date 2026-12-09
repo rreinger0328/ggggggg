@@ -3,6 +3,7 @@ package notifier
 import (
 	"context"
 	"fmt"
+	"html"
 	"strings"
 	"sync"
 	"time"
@@ -16,18 +17,18 @@ import (
 // chat. A digest keeps the operator's phone readable and lets each message
 // carry a whole batch's worth of context.
 //
-// Confirmed hits and suspected ones are kept in separate lists and rendered in
-// separate sections: a suspected image has not passed the checksum, and mixing
-// it into the confirmed list would make every entry untrustworthy.
+// Confirmed hits and suspected ones are rendered in separate, visually distinct
+// sections: a suspected image has not passed the checksum, and mixing it into
+// the confirmed list would make every entry untrustworthy.
 type Digest struct {
 	// FlushAt sends as soon as this many entries are queued (either kind).
 	FlushAt int
 	// Interval sends whatever is queued after this long, even if below FlushAt.
 	Interval time.Duration
-	// MaxEntries caps how many hits one section lists; the rest are counted.
+	// MaxEntries caps how many hits one section lists.
 	MaxEntries int
-	// Header is the first line of every digest.
-	Header string
+	// WordsPerLine wraps a phrase for readability.
+	WordsPerLine int
 
 	mu       sync.Mutex
 	entries  []Entry
@@ -51,10 +52,10 @@ type Entry struct {
 
 func NewDigest() *Digest {
 	return &Digest{
-		FlushAt:    20,
-		Interval:   10 * time.Minute,
-		MaxEntries: 100,
-		Header:     "助记词扫描汇总",
+		FlushAt:      20,
+		Interval:     10 * time.Minute,
+		MaxEntries:   50,
+		WordsPerLine: 3,
 	}
 }
 
@@ -121,8 +122,6 @@ func (d *Digest) Due(now time.Time) bool {
 	return now.Sub(d.lastAt) >= d.Interval
 }
 
-// oldestLocked returns the timestamp of the oldest queued entry. Caller holds
-// the lock.
 func (d *Digest) oldestLocked() time.Time {
 	var oldest time.Time
 	for _, e := range d.entries {
@@ -138,8 +137,12 @@ func (d *Digest) oldestLocked() time.Time {
 	return oldest
 }
 
-// Take drains the queue and renders one message. Returns empty string when
+// Take drains the queue and renders one HTML message. Returns empty string when
 // there is nothing to send.
+//
+// HTML mode gives the two tiers real visual separation; every value that comes
+// from a filename is escaped, because a name with '<' would otherwise break the
+// whole message and produce a 400 from Telegram.
 func (d *Digest) Take(now time.Time) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -154,55 +157,108 @@ func (d *Digest) Take(now time.Time) string {
 	d.lastAt = now
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s\n", d.Header)
-	fmt.Fprintf(&sb, "确认: %d   疑似: %d\n", len(confirmed), len(suspects))
-	sb.WriteString(strings.Repeat("=", 24))
-	sb.WriteString("\n")
 
 	if len(confirmed) > 0 {
-		sb.WriteString("\n【确认命中】checksum 通过\n")
-		writeEntries(&sb, confirmed, d.MaxEntries, true)
+		fmt.Fprintf(&sb, "<b>🔴 确认命中 · %d 张</b>\n", len(confirmed))
+		sb.WriteString("<code>━━━━━━━━━━━━━━━━━━</code>\n")
+		writeConfirmed(&sb, confirmed, d.MaxEntries, d.WordsPerLine)
 	}
 
 	if len(suspects) > 0 {
-		sb.WriteString("\n【疑似命中】OCR 近似但未通过校验，请看原图确认\n")
-		writeEntries(&sb, suspects, d.MaxEntries, false)
+		if len(confirmed) > 0 {
+			sb.WriteString("\n")
+		}
+		fmt.Fprintf(&sb, "<b>🟡 疑似命中 · %d 张</b>\n", len(suspects))
+		sb.WriteString("<code>━━━━━━━━━━━━━━━━━━</code>\n")
+		writeSuspected(&sb, suspects, d.MaxEntries)
+		sb.WriteString("\n<i>疑似项未通过校验，请看原图确认</i>\n")
 	}
 
-	if len(suspects) > 0 {
-		sb.WriteString("\n提示: 疑似项通常是拍摄倾斜、摩尔纹或对焦不清导致识别的词出错。\n")
-	}
 	return sb.String()
 }
 
-// writeEntries renders one section. Confirmed entries print their phrase;
-// suspected entries print the closest run and how many words were recognised.
-func writeEntries(sb *strings.Builder, list []Entry, max int, withPhrase bool) {
-	shown := list
-	omitted := 0
-	if max > 0 && len(list) > max {
-		shown = list[:max]
-		omitted = len(list) - max
+// writeConfirmed renders the checksum-passed section.
+func writeConfirmed(sb *strings.Builder, list []Entry, max, perLine int) {
+	shown, omitted := cut(list, max)
+	for _, e := range shown {
+		fmt.Fprintf(sb, "\n📸 <b>%s</b>\n", html.EscapeString(e.File))
+		fmt.Fprintf(sb, "   <code>%d 词</code> · %s\n", e.Count, stamp(e.At))
+		writePhrase(sb, e.Words, perLine)
 	}
-	for i, e := range shown {
-		fmt.Fprintf(sb, "%d. %s\n", i+1, e.File)
-		if withPhrase {
-			if len(e.Words) > 0 {
-				fmt.Fprintf(sb, "   %d词: %s\n", e.Count, strings.Join(e.Words, " "))
+	if omitted > 0 {
+		fmt.Fprintf(sb, "\n<i>…另有 %d 张未列出</i>\n", omitted)
+	}
+}
+
+// writeSuspected renders the near-miss section.
+//
+// The wording matters: "识别到 14 词，缺 2 词" tells the operator what to look
+// for in the image, where "最长连续 10 词" is an implementation detail.
+//
+// NOTE: with no <a href> or <pre> around it, <code> renders monospace inline.
+func writeSuspected(sb *strings.Builder, list []Entry, max int) {
+	shown, omitted := cut(list, max)
+	for _, e := range shown {
+		fmt.Fprintf(sb, "\n📸 <b>%s</b>\n", html.EscapeString(e.File))
+		missing := 0
+		if e.ListWords > 0 && e.Longest > 0 {
+			// A 12-word phrase needs 12 in a row; anything shorter is short by
+			// that many. Report against 12, the common case.
+			if e.Longest < 12 {
+				missing = 12 - e.Longest
 			}
-			continue
 		}
-		// Suspected: report how close it got, not a fake phrase.
-		if e.Longest > 0 {
-			fmt.Fprintf(sb, "   最长连续 %d 词 / 共识别 %d 个词表词\n", e.Longest, e.ListWords)
+		fmt.Fprintf(sb, "   <code>识别到 %d 词</code>", e.ListWords)
+		if missing > 0 {
+			fmt.Fprintf(sb, " · <code>缺 %d 词</code>", missing)
+		} else if e.Longest >= 12 {
+			// Twelve or more in a row but still no checksum match: one of them
+			// was misread, not missing.
+			sb.WriteString(" · <code>有词被认错</code>")
 		}
+		sb.WriteString("\n")
 		if len(e.Words) > 0 {
-			fmt.Fprintf(sb, "   近似: %s\n", strings.Join(e.Words, " "))
+			writePhrase(sb, e.Words, 4)
 		}
 	}
 	if omitted > 0 {
-		fmt.Fprintf(sb, "   还有 %d 条未列出（超出单条上限）\n", omitted)
+		fmt.Fprintf(sb, "\n<i>…另有 %d 张未列出</i>\n", omitted)
 	}
+}
+
+// writePhrase wraps the words for readability and escapes them.
+func writePhrase(sb *strings.Builder, words []string, perLine int) {
+	if len(words) == 0 || perLine < 1 {
+		return
+	}
+	sb.WriteString("   ")
+	for i, w := range words {
+		if i > 0 {
+			if i%perLine == 0 {
+				sb.WriteString("\n   ")
+			} else {
+				sb.WriteString(" ")
+			}
+		}
+		sb.WriteString(html.EscapeString(w))
+	}
+	sb.WriteString("\n")
+}
+
+// cut applies the per-section cap.
+func cut(list []Entry, max int) ([]Entry, int) {
+	if max > 0 && len(list) > max {
+		return list[:max], len(list) - max
+	}
+	return list, 0
+}
+
+// stamp renders the hit time as HH:MM in the local zone.
+func stamp(t time.Time) string {
+	if t.IsZero() {
+		return "--:--"
+	}
+	return t.Format("15:04")
 }
 
 // Send flushes the digest through a Telegram sender. Safe to call when nothing
@@ -222,7 +278,7 @@ func (d *Digest) Send(ctx context.Context, tg *Telegram, now time.Time) (int, er
 	if tg == nil {
 		return 0, nil
 	}
-	if err := tg.Send(ctx, msg); err != nil {
+	if err := tg.SendHTML(ctx, msg); err != nil {
 		return 0, err
 	}
 	return n, nil

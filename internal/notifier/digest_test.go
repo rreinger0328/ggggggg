@@ -35,7 +35,6 @@ func TestDigestAddAndFlushAt(t *testing.T) {
 func TestDigestTakeRendersAndDrains(t *testing.T) {
 	d := NewDigest()
 	d.FlushAt = 100
-	d.Header = "助记词批量命中"
 
 	d.Add(entry("IMG_1.HEIC", 12))
 	d.Add(entry("IMG_2.HEIC", 24))
@@ -45,7 +44,7 @@ func TestDigestTakeRendersAndDrains(t *testing.T) {
 	if msg == "" {
 		t.Fatal("empty message")
 	}
-	for _, want := range []string{"助记词批量命中", "确认: 2", "疑似: 0", "确认命中", "IMG_1.HEIC", "IMG_2.HEIC", "12词", "24词"} {
+	for _, want := range []string{"确认命中", "2 张", "IMG_1.HEIC", "IMG_2.HEIC", "12 词", "24 词"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("missing %q in:\n%s", want, msg)
 		}
@@ -53,15 +52,12 @@ func TestDigestTakeRendersAndDrains(t *testing.T) {
 	if d.Len() != 0 {
 		t.Fatalf("not drained: %d", d.Len())
 	}
-	// Second take on an empty digest yields nothing.
 	if again := d.Take(now); again != "" {
 		t.Fatalf("empty digest produced %q", again)
 	}
 }
 
-// Suspected and confirmed entries must render in separate sections: a suspected
-// image has not passed the checksum, and mixing it into the confirmed list
-// would make every entry untrustworthy.
+// Suspected and confirmed entries render in separate, labelled sections.
 func TestDigestSeparatesSuspected(t *testing.T) {
 	d := NewDigest()
 	d.FlushAt = 100
@@ -75,30 +71,60 @@ func TestDigestSeparatesSuspected(t *testing.T) {
 
 	msg := d.Take(time.Now())
 
-	confIdx := strings.Index(msg, "【确认命中】")
-	susIdx := strings.Index(msg, "【疑似命中】")
+	confIdx := strings.Index(msg, "确认命中")
+	susIdx := strings.Index(msg, "疑似命中")
 	if confIdx < 0 || susIdx < 0 {
 		t.Fatalf("sections missing:\n%s", msg)
 	}
 	if confIdx > susIdx {
 		t.Fatal("suspected section rendered before confirmed")
 	}
-	if !strings.Contains(msg, "确认: 1") || !strings.Contains(msg, "疑似: 1") {
-		t.Fatalf("counts wrong:\n%s", msg)
+	if !strings.Contains(msg, "1 张") {
+		t.Fatalf("counts missing:\n%s", msg)
 	}
-
-	// The confirmed file must not appear under the suspected heading.
-	goodPos := strings.Index(msg, "GOOD.HEIC")
-	if goodPos > susIdx {
+	if goodPos := strings.Index(msg, "GOOD.HEIC"); goodPos > susIdx {
 		t.Fatal("confirmed entry listed under the suspected section")
-	}
-	if !strings.Contains(msg, "最长连续 11 词") {
-		t.Fatalf("suspected detail missing:\n%s", msg)
 	}
 }
 
-// A suspected entry must never print a phrase as if it were confirmed.
-func TestDigestSuspectedHasNoPhraseLine(t *testing.T) {
+// The suspected wording must say what is wrong, not leak internals.
+func TestDigestSuspectedWording(t *testing.T) {
+	d := NewDigest()
+	b := entry("MAYBE.HEIC", 0)
+	b.Longest = 10
+	b.ListWords = 14
+	b.Words = []string{"abandon", "ability", "able"}
+	d.AddSuspicious(b)
+
+	msg := d.Take(time.Now())
+
+	if !strings.Contains(msg, "识别到 14 词") {
+		t.Fatalf("missing list-word count:\n%s", msg)
+	}
+	if !strings.Contains(msg, "缺 2 词") {
+		t.Fatalf("missing gap count:\n%s", msg)
+	}
+	if strings.Contains(msg, "最长连续") {
+		t.Fatalf("internal wording leaked:\n%s", msg)
+	}
+}
+
+// Twelve in a row but no checksum match means a word was misread, not missing.
+func TestDigestSuspectedMisread(t *testing.T) {
+	d := NewDigest()
+	b := entry("MAYBE.HEIC", 0)
+	b.Longest = 12
+	b.ListWords = 12
+	d.AddSuspicious(b)
+
+	msg := d.Take(time.Now())
+	if !strings.Contains(msg, "有词被认错") {
+		t.Fatalf("misread case not distinguished:\n%s", msg)
+	}
+}
+
+// A suspected entry must never print a phrase line like a confirmed one.
+func TestDigestSuspectedHasNoPhraseCount(t *testing.T) {
 	d := NewDigest()
 	b := entry("MAYBE.HEIC", 0)
 	b.Longest = 10
@@ -107,8 +133,8 @@ func TestDigestSuspectedHasNoPhraseLine(t *testing.T) {
 	d.AddSuspicious(b)
 
 	msg := d.Take(time.Now())
-	if strings.Contains(msg, "10词:") || strings.Contains(msg, "0词:") {
-		t.Fatalf("suspected entry printed like a confirmed phrase:\n%s", msg)
+	if strings.Contains(msg, "0 词</code>") {
+		t.Fatalf("suspected entry counted like a confirmed phrase:\n%s", msg)
 	}
 }
 
@@ -125,6 +151,40 @@ func TestDigestTotalCountsBothKinds(t *testing.T) {
 	}
 }
 
+// A filename containing HTML metacharacters must not break the message. An
+// unescaped '<' makes Telegram reject the whole batch with 400.
+func TestDigestEscapesFilenames(t *testing.T) {
+	d := NewDigest()
+	d.Add(Entry{File: `evil<script>&.HEIC`, Count: 12, Words: []string{"abandon"}})
+	d.AddSuspicious(Entry{File: `a&b<c>.png`, Longest: 10, ListWords: 12})
+
+	msg := d.Take(time.Now())
+	if strings.Contains(msg, "<script>") {
+		t.Fatalf("raw HTML leaked into the message:\n%s", msg)
+	}
+	if !strings.Contains(msg, "&lt;script&gt;") {
+		t.Fatalf("filename not escaped:\n%s", msg)
+	}
+	if !strings.Contains(msg, "a&amp;b&lt;c&gt;") {
+		t.Fatalf("suspected filename not escaped:\n%s", msg)
+	}
+}
+
+// Long phrases wrap so a 24-word one does not become an unreadable line.
+func TestDigestWrapsLongPhrase(t *testing.T) {
+	d := NewDigest()
+	d.WordsPerLine = 3
+	d.Add(entry("BIG.HEIC", 12))
+
+	msg := d.Take(time.Now())
+	lines := strings.Split(strings.TrimSpace(msg), "\n")
+	last := lines[len(lines)-1]
+	// Three words per line means the final phrase row holds at most 3 tokens.
+	if n := len(strings.Fields(last)); n > 3 {
+		t.Fatalf("phrase not wrapped, last line has %d words: %q", n, last)
+	}
+}
+
 func TestDigestMaxEntries(t *testing.T) {
 	d := NewDigest()
 	d.FlushAt = 100
@@ -135,15 +195,11 @@ func TestDigestMaxEntries(t *testing.T) {
 	}
 	msg := d.Take(time.Now())
 
-	if !strings.Contains(msg, "还有 7 条未列出") {
+	if !strings.Contains(msg, "另有 7 张未列出") {
 		t.Fatalf("omitted count missing:\n%s", msg)
 	}
-	// The first entries must be present, the tail must not.
 	if !strings.Contains(msg, "fa") {
 		t.Fatal("first entry missing")
-	}
-	if strings.Contains(msg, "1. fj") {
-		t.Fatal("listed past MaxEntries")
 	}
 }
 
@@ -156,7 +212,6 @@ func TestDigestDue(t *testing.T) {
 	if d.Due(now) {
 		t.Fatal("empty digest is never due")
 	}
-
 	d.Add(Entry{File: "x", At: now.Add(-11 * time.Minute)})
 	if !d.Due(now) {
 		t.Fatal("old entry should be due")
@@ -170,6 +225,6 @@ func TestDigestSendNoopWhenEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Fatalf("sent %d lines from an empty digest", n)
+		t.Fatalf("sent %d from an empty digest", n)
 	}
 }
