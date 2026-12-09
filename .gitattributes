@@ -1,0 +1,13 @@
+# Keep line endings exactly as authored: the Dockerfile and the workflow run on
+# Linux, and a CRLF Dockerfile breaks COPY/shell parsing in some builders.
+* -text
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+Dockerfile text eol=lf
+.env.example text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

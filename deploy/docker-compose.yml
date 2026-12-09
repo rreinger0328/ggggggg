@@ -1,0 +1,31 @@
+services:
+  mnemonic-scanner:
+    image: ghcr.io/foqopjek-cell/ggg:latest
+    # To build locally instead of pulling, comment out `image:` and uncomment:
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile
+    container_name: mnemonic-scanner
+    restart: unless-stopped
+    environment:
+      TG_BOT_TOKEN: ${TG_BOT_TOKEN}
+      TG_CHAT_ID: ${TG_CHAT_ID}
+      SCAN_DIR: /pics
+      SCAN_INTERVAL: ${SCAN_INTERVAL:-5m}
+      SCAN_CONCURRENCY: ${SCAN_CONCURRENCY:-4}
+      STATE_PATH: /state/state.json
+      TZ: ${TZ:-Asia/Singapore}
+    volumes:
+      # Read-only: the scanner never writes to the library.
+      - ${PIC_DIR:-/data/pics}:/pics:ro
+      # Persists the incremental state across restarts and image updates.
+      - ./state:/state
+    mem_limit: 1g
+    tmpfs:
+      # HEIC -> JPEG intermediates live in RAM and die with the file.
+      - /tmp:size=512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

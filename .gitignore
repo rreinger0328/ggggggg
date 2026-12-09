@@ -1,0 +1,12 @@
+# build output
+/scanner
+/scanner.exe
+/dist/
+
+# local runtime state
+/deploy/state/
+*.log
+
+# local env with real credentials
+.env
+deploy/.env
