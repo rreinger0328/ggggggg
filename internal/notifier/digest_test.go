@@ -45,7 +45,7 @@ func TestDigestTakeRendersAndDrains(t *testing.T) {
 	if msg == "" {
 		t.Fatal("empty message")
 	}
-	for _, want := range []string{"助记词批量命中", "数量: 2", "IMG_1.HEIC", "IMG_2.HEIC", "12词", "24词"} {
+	for _, want := range []string{"助记词批量命中", "确认: 2", "疑似: 0", "确认命中", "IMG_1.HEIC", "IMG_2.HEIC", "12词", "24词"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("missing %q in:\n%s", want, msg)
 		}
@@ -56,6 +56,72 @@ func TestDigestTakeRendersAndDrains(t *testing.T) {
 	// Second take on an empty digest yields nothing.
 	if again := d.Take(now); again != "" {
 		t.Fatalf("empty digest produced %q", again)
+	}
+}
+
+// Suspected and confirmed entries must render in separate sections: a suspected
+// image has not passed the checksum, and mixing it into the confirmed list
+// would make every entry untrustworthy.
+func TestDigestSeparatesSuspected(t *testing.T) {
+	d := NewDigest()
+	d.FlushAt = 100
+
+	d.Add(entry("GOOD.HEIC", 12))
+	b := entry("MAYBE.HEIC", 0)
+	b.Longest = 11
+	b.ListWords = 11
+	b.Words = []string{"abandon", "ability"}
+	d.AddSuspicious(b)
+
+	msg := d.Take(time.Now())
+
+	confIdx := strings.Index(msg, "【确认命中】")
+	susIdx := strings.Index(msg, "【疑似命中】")
+	if confIdx < 0 || susIdx < 0 {
+		t.Fatalf("sections missing:\n%s", msg)
+	}
+	if confIdx > susIdx {
+		t.Fatal("suspected section rendered before confirmed")
+	}
+	if !strings.Contains(msg, "确认: 1") || !strings.Contains(msg, "疑似: 1") {
+		t.Fatalf("counts wrong:\n%s", msg)
+	}
+
+	// The confirmed file must not appear under the suspected heading.
+	goodPos := strings.Index(msg, "GOOD.HEIC")
+	if goodPos > susIdx {
+		t.Fatal("confirmed entry listed under the suspected section")
+	}
+	if !strings.Contains(msg, "最长连续 11 词") {
+		t.Fatalf("suspected detail missing:\n%s", msg)
+	}
+}
+
+// A suspected entry must never print a phrase as if it were confirmed.
+func TestDigestSuspectedHasNoPhraseLine(t *testing.T) {
+	d := NewDigest()
+	b := entry("MAYBE.HEIC", 0)
+	b.Longest = 10
+	b.ListWords = 12
+	b.Words = []string{"abandon", "ability"}
+	d.AddSuspicious(b)
+
+	msg := d.Take(time.Now())
+	if strings.Contains(msg, "10词:") || strings.Contains(msg, "0词:") {
+		t.Fatalf("suspected entry printed like a confirmed phrase:\n%s", msg)
+	}
+}
+
+func TestDigestTotalCountsBothKinds(t *testing.T) {
+	d := NewDigest()
+	d.FlushAt = 3
+	d.Add(entry("a", 12))
+	d.AddSuspicious(entry("b", 0))
+	if d.Total() != 2 {
+		t.Fatalf("total=%d want 2", d.Total())
+	}
+	if !d.AddSuspicious(entry("c", 0)) {
+		t.Fatal("did not flush at FlushAt across both kinds")
 	}
 }
 

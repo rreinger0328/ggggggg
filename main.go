@@ -192,11 +192,12 @@ type Engine struct {
 }
 
 type Stats struct {
-	Scanned int
-	Hits    int
-	Errors  int
-	Skipped int
-	Moved   int
+	Scanned  int
+	Hits     int
+	Suspects int
+	Errors   int
+	Skipped  int
+	Moved    int
 }
 
 func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
@@ -223,9 +224,10 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 	log.Printf("pending files: %d", len(pending))
 
 	type result struct {
-		file scanner.File
-		hits []scanner.Hit
-		err  error
+		file    scanner.File
+		hits    []scanner.Hit
+		suspect *scanner.Suspicion
+		err     error
 	}
 
 	jobs := make(chan scanner.File)
@@ -237,8 +239,8 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 		go func() {
 			defer wg.Done()
 			for f := range jobs {
-				hits, err := e.processFile(ctx, f)
-				results <- result{file: f, hits: hits, err: err}
+				hits, suspect, err := e.processFile(ctx, f)
+				results <- result{file: f, hits: hits, suspect: suspect, err: err}
 			}
 		}()
 	}
@@ -276,16 +278,21 @@ func (e *Engine) Cycle(ctx context.Context) (Stats, error) {
 			words = r.hits[0].Count
 		}
 
+		suspect := false
 		if hit {
 			for _, h := range r.hits {
 				st.Hits++
 				e.report(ctx, r.file, h)
 			}
+		} else if r.suspect != nil {
+			suspect = true
+			st.Suspects++
+			e.reportSuspect(ctx, r.file, r.suspect)
 		} else {
 			log.Printf("clean %s", r.file.Path)
 		}
 
-		e.st.Mark(r.file.Path, r.file.MTime, r.file.Size, hit, words)
+		e.st.Mark(r.file.Path, r.file.MTime, r.file.Size, hit || suspect, words)
 
 		// Move the file out after it is recorded. A move failure must not
 		// lose the result, so it is logged and the state stays written.
@@ -331,23 +338,28 @@ func (e *Engine) FlushDigest(ctx context.Context) {
 
 // processFile converts if needed, OCRs, and matches. Temporary artefacts are
 // released before returning so a long batch never fills /tmp.
-func (e *Engine) processFile(ctx context.Context, f scanner.File) ([]scanner.Hit, error) {
+//
+// A clean result is checked for a near-miss: an image that yields many BIP39
+// words but no valid phrase is almost certainly a seed screen that OCR could
+// not fully read, and it is worth surfacing as suspected rather than discarded.
+func (e *Engine) processFile(ctx context.Context, f scanner.File) ([]scanner.Hit, *scanner.Suspicion, error) {
 	imgPath, cleanup, err := e.conv.Prepare(ctx, f.Path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer cleanup()
 
-	// Extract stops at the first tier that yields a match, so a clean
-	// screenshot costs one OCR run instead of a full sweep.
-	hits, err := e.ocr.Extract(ctx, imgPath)
+	hits, text, err := e.ocr.Extract(ctx, imgPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return hits, nil
+	if len(hits) > 0 || text == "" {
+		return hits, nil, nil
+	}
+	return nil, scanner.Suspect(text), nil
 }
 
-// report queues one hit into the digest.
+// report queues one confirmed hit into the digest.
 func (e *Engine) report(ctx context.Context, f scanner.File, h scanner.Hit) {
 	if e.cfg.dryRun || e.tg == nil {
 		log.Printf("HIT (dry-run) %s (%d words)", f.Path, h.Count)
@@ -365,7 +377,34 @@ func (e *Engine) report(ctx context.Context, f scanner.File, h scanner.Hit) {
 	})
 	log.Printf("hit queued %s (%d words), digest=%d", f.Path, h.Count, e.digest.Len())
 
-	// Full buffer: push immediately so a burst does not wait for the interval.
+	if full {
+		e.FlushDigest(ctx)
+	}
+}
+
+// reportSuspect queues a near-miss separately from confirmed hits.
+func (e *Engine) reportSuspect(ctx context.Context, f scanner.File, s *scanner.Suspicion) {
+	if s == nil {
+		return
+	}
+	if e.cfg.dryRun || e.tg == nil {
+		log.Printf("SUSPECT (dry-run) %s (longest=%d listwords=%d)", f.Path, s.Longest, s.ListWords)
+		return
+	}
+	if e.digest == nil {
+		return
+	}
+	full := e.digest.AddSuspicious(notifier.Entry{
+		File:      f.Name,
+		Path:      f.Path,
+		Words:     s.Words,
+		Longest:   s.Longest,
+		ListWords: s.ListWords,
+		At:        time.Now(),
+	})
+	log.Printf("suspect queued %s (longest=%d listwords=%d), digest=%d",
+		f.Path, s.Longest, s.ListWords, e.digest.Suspects())
+
 	if full {
 		e.FlushDigest(ctx)
 	}

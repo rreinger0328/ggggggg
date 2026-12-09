@@ -75,13 +75,12 @@ type ocrPass struct {
 const PassSeparator = "~~~pass~~~"
 
 // Extract returns the first mnemonic found, running OCR tiers in order and
-// stopping as soon as something matches.
+// stopping as soon as something matches. The concatenated text of every pass
+// that ran is returned alongside, so the caller can look for a near-miss.
 //
 // This is the difference between 4s and 60s per image at scale: a clean
-// screenshot hits in the first tier and never touches the crop passes. Early
-// exit is per-pass rather than per-tier so a single lucky pass short-circuits
-// the rest.
-func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, error) {
+// screenshot hits in the first tier and never touches the crop passes.
+func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, string, error) {
 	deadline := time.Time{}
 	if t.MaxTotal > 0 {
 		deadline = time.Now().Add(t.MaxTotal)
@@ -91,20 +90,22 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, error) 
 	}
 
 	var lastErr error
-	ran := 0
+	var all strings.Builder
 
-	// tier runs passes in order, returning as soon as one matches.
+	// tier runs passes in order, returning as soon as one matches. Every pass
+	// that produces text is appended to all, whether or not it matched.
 	tier := func(passes []ocrPass) []Hit {
 		for _, p := range passes {
 			if ctx.Err() != nil || expired() {
 				return nil
 			}
 			txt, err := t.run(ctx, p.path, p.psm)
-			ran++
 			if err != nil {
 				lastErr = err
 				continue
 			}
+			all.WriteString(txt)
+			all.WriteString("\n" + PassSeparator + "\n")
 			if hits := Match(txt); len(hits) > 0 {
 				return hits
 			}
@@ -118,16 +119,15 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, error) 
 		fast = append(fast, ocrPass{imgPath, psm, fmt.Sprintf("full-psm%d", psm)})
 	}
 	if hits := tier(fast); len(hits) > 0 {
-		return hits, nil
+		return hits, all.String(), nil
 	}
 
 	// Tier 1.5: contrast-stretched, upscaled, sharpened full frame.
 	if !expired() && ctx.Err() == nil {
 		if p, cleanup, err := t.renderFull(imgPath, 2); err == nil {
 			defer cleanup()
-			hits := tier([]ocrPass{{p, 6, "full-enhanced"}})
-			if len(hits) > 0 {
-				return hits, nil
+			if hits := tier([]ocrPass{{p, 6, "full-enhanced"}}); len(hits) > 0 {
+				return hits, all.String(), nil
 			}
 		}
 	}
@@ -135,10 +135,13 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, error) 
 	// Prefilter: only pay for the crop tier when the cheap passes suggest the
 	// image has a word grid in it at all.
 	if len(t.Regions) == 0 || expired() || ctx.Err() != nil {
-		return nil, lastErr
+		if all.Len() == 0 && lastErr != nil {
+			return nil, "", lastErr
+		}
+		return nil, all.String(), nil
 	}
 	if !t.looksLikeWordGrid(ctx, imgPath) {
-		return nil, lastErr
+		return nil, all.String(), nil
 	}
 
 	// Tier 2: crop candidates.
@@ -149,14 +152,14 @@ func (t *Tesseract) Extract(ctx context.Context, imgPath string) ([]Hit, error) 
 			passes = append(passes, ocrPass{item.path, 6, item.desc})
 		}
 		if hits := tier(passes); len(hits) > 0 {
-			return hits, nil
+			return hits, all.String(), nil
 		}
 	}
 
-	if ran == 0 && lastErr != nil {
-		return nil, lastErr
+	if all.Len() == 0 && lastErr != nil {
+		return nil, "", lastErr
 	}
-	return nil, nil
+	return nil, all.String(), nil
 }
 
 // looksLikeWordGrid reports whether the fast tier's text contains enough BIP39
