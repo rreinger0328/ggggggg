@@ -359,6 +359,20 @@ func (t *Tesseract) run(parent context.Context, imgPath string, psm int, deadlin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
+	// Pin every tesseract process to one thread.
+	//
+	// tesseract is built with OpenMP and defaults to one thread per core. With
+	// N workers outside, that is N×C threads on C cores: massive oversubscription
+	// that starves the memory-bandwidth-bound passes. Measured on 8 vCPU with 7
+	// workers: psm 4 blew its 45s timeout on 7 of 10 images, while the same 10
+	// images at 1 worker finished in 34s with no errors. One thread per process
+	// makes the outside worker count the only parallelism, which is what the
+	// queue already controls.
+	cmd.Env = append(os.Environ(),
+		"OMP_THREAD_LIMIT=1",
+		"OMP_NUM_THREADS=1",
+	)
+
 	err := cmd.Run()
 	if err != nil {
 		if deadline.IsZero() || time.Now().Before(deadline) {
