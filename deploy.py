@@ -288,30 +288,66 @@ def step_source(c, cfg):
         ok("源码已部署")
         return
 
-    token = cfg["gh_token"]
-    auth = f"https://{GIT_OWNER}:{token}@github.com/{GIT_OWNER}/{GIT_REPO}.git"
+    # GitHub path. Credentials never appear in a process argument list:
+    # git reads them from a one-shot credential helper written to a 0600 file
+    # and removed immediately after the clone.
     clean = f"https://github.com/{GIT_OWNER}/{GIT_REPO}.git"
+    repo_url = cfg.get("repo_url") or clean
+    token = cfg.get("gh_token", "")
+
+    if repo_url.startswith("ssh://") or repo_url.startswith("git@"):
+        # Deploy key: the server's own SSH config holds the identity, so this
+        # script never sees a secret at all.
+        remote = repo_url
+        helper = ""
+    elif token:
+        remote = clean
+        helper = f"""cat > /tmp/.git-cred <<'GITCRED'
+#!/bin/sh
+echo username={GIT_OWNER}
+echo password={token}
+GITCRED
+chmod 700 /tmp/.git-cred
+"""
+    else:
+        # Public repo or a preconfigured remote.
+        remote = repo_url
+        helper = ""
+
+    # The removal must be an EXIT trap, not a trailing command: with `set -e`
+    # a failed clone aborts the script before any later command runs, and the
+    # credential file would stay on disk. Confirmed by leaving one behind.
+    cleanup = "trap 'rm -f /tmp/.git-cred' EXIT INT TERM" if helper else ":"
+    cred_args = "-c credential.helper=/tmp/.git-cred" if helper else ""
 
     rc, out, er = sh(c, f"""
+        {cleanup}
         set -e
+        {helper}
         if [ -d {DEST}/.git ]; then
           cd {DEST}
-          git remote set-url origin {shlex.quote(auth)}
-          git fetch --all -q && git reset --hard origin/main -q
+          git remote set-url origin {shlex.quote(remote)}
+          git {cred_args} fetch --all -q
+          git reset --hard origin/main -q
         else
           rm -rf {DEST}
-          git clone {shlex.quote(auth)} {DEST}
+          git {cred_args} clone {shlex.quote(remote)} {DEST}
         fi
         cd {DEST}
         git remote set-url origin {shlex.quote(clean)}
-        git rev-parse --short HEAD
+        git log -1 --format='%h %s'
+        rm -f /tmp/.git-cred
     """, timeout=600)
     show(out, er)
     if rc != 0:
         err("拉取失败")
-        dim("服务器访问不了 GitHub 就用 --archive 从本地传")
+        if "Authentication" in er or "could not read" in er or "403" in er:
+            warn("GitHub token 无效或过期，或没有该私有仓库的 repo 权限")
+        elif "Repository not found" in er or "not found" in er.lower():
+            warn("仓库不存在，或凭据没有访问权限")
+        dim("三种解法：新的 --gh-token / --repo-url 走 Deploy Key / --archive 本地归档")
         sys.exit(10)
-    ok("源码已就绪")
+    ok("源码已从 GitHub 就绪")
 
 
 def step_env(c, cfg, info):
@@ -467,7 +503,11 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("DEPLOY_PORT", 22)))
     p.add_argument("--password", default=os.environ.get("DEPLOY_PASS", ""))
     p.add_argument("--key", default=os.environ.get("DEPLOY_KEY", ""))
-    p.add_argument("--gh-token", default=os.environ.get("GH_TOKEN", ""))
+    p.add_argument("--gh-token", default=os.environ.get("GH_TOKEN", ""),
+                   help="GitHub PAT（需要 repo 权限）。也可用 GH_TOKEN 环境变量")
+    p.add_argument("--repo-url", default=os.environ.get("REPO_URL", ""),
+                   help="直接指定仓库地址。Deploy Key 用 git@host:owner/repo.git，"
+                        "public 仓库用 https 地址。给了这个就不需要 token")
     p.add_argument("--archive", default=os.environ.get("ARCHIVE", ""),
                    help="本地 tarball，服务器上不了 GitHub 时用")
     p.add_argument("--tg-token", default=os.environ.get("TG_BOT_TOKEN", ""))
@@ -491,8 +531,26 @@ def main():
         cfg["key"] = ask("私钥路径（可留空）", required=False)
         if not cfg["key"]:
             cfg["password"] = ask("SSH 密码", secret=True)
-    if not cfg["archive"] and not cfg["gh_token"]:
-        cfg["gh_token"] = ask("GitHub token（或改用 --archive）", secret=True, required=False)
+    if not cfg["archive"] and not cfg["gh_token"] and not cfg.get("repo_url"):
+        say(f"\n{C.B}源码来源{C.END}")
+        dim("1 = GitHub token（HTTPS）")
+        dim("2 = Deploy Key 地址（git@...，脚本不碰凭据）")
+        dim("3 = public 仓库 HTTPS 地址")
+        dim("4 = 本地归档 tarball")
+        choice = ask("选择 [1-4]", default="1")
+        if choice == "1":
+            dim("格式：ghp_ 开头，需要 repo 权限")
+            cfg["gh_token"] = ask("GitHub token", secret=True)
+        elif choice == "2":
+            cfg["repo_url"] = ask("仓库地址", default="git@github-deploy:rreinger0328/ggggggg.git")
+        elif choice == "3":
+            cfg["repo_url"] = ask("仓库地址",
+                                  default=f"https://github.com/{GIT_OWNER}/{GIT_REPO}.git")
+        elif choice == "4":
+            cfg["archive"] = ask("本地 tarball 路径")
+        else:
+            err("无效选择")
+            sys.exit(1)
     if not cfg["tg_token"]:
         dim("格式：数字:字母数字，共约 46 字符")
         cfg["tg_token"] = ask("TG_BOT_TOKEN", secret=True, required=True)
@@ -502,7 +560,13 @@ def main():
     say(f"\n{C.B}参数{C.END}")
     say(f"  服务器 {cfg['user']}@{cfg['host']}:{cfg['port']}")
     say(f"  认证   {'私钥' if cfg['key'] else '密码'}")
-    say(f"  源码   {'本地归档 ' + os.path.basename(cfg['archive']) if cfg['archive'] else 'GitHub'}")
+    if cfg["archive"]:
+        src = f"本地归档 {os.path.basename(cfg['archive'])}"
+    elif cfg.get("repo_url"):
+        src = f"GitHub {cfg['repo_url']}"
+    else:
+        src = f"GitHub (token {cfg['gh_token'][:6]}...)"
+    say(f"  源码   {src}")
     say(f"  图片   {PIC_DIR}   归档 {ARCHIVE_DIR}（保留 {cfg['retain_days']} 天）")
     say(f"  推送   每 {cfg['digest_size']} 条或 {cfg['digest_interval']}，附图={cfg['digest_photos']}")
 
